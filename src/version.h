@@ -3,7 +3,7 @@
 /* Single source of truth for the app's display name and version.
  * The name lives here (and in the Makefile TITLE) so it can be
  * renamed in one place. Rich picked "BrewStore" on 2026-11-27. */
-#define BS_VERSION "1.00"
+#define BS_VERSION "1.01"
 #define BS_APP_NAME "BrewStore"
 #define BS_AUTHOR "Richard (Saber)"
 #define BS_TITLE_ID "STOR00001"

@@ -1,6 +1,6 @@
 # BrewStore
 
-BrewStore v1.00 — by Richard (Saber)
+BrewStore v1.01 — by Richard (Saber)
 
 ## What it is
 
