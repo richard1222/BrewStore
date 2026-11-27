@@ -1,6 +1,7 @@
 /* Host tests for the BrewStore store parser, run against REAL
  * store pages recorded during recon (tests/fixtures/). */
 #include "store.h"
+#include "net.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -144,6 +145,25 @@ int main(void) {
                         out, sizeof(out));
         CHECK_STR(out, "Hello world\nNext & more");
     }
+
+    /* ---- download size expectation (the qDNSm regression) ----
+     * The store labels qDNSm "508 KB" (rounded, KiB-based); the
+     * real file is 521,152 bytes. The old code turned the label
+     * into an expected size of 508,000 and failed a perfect
+     * download with "size mismatch". The expectation must come
+     * from the response's Content-Length, never the label. */
+    CHECK(bs_parse_human_size("508 KB") == 508000);
+    CHECK(bs_dl_expected_total(0, 521152) == 521152);
+    CHECK(bs_dl_size_matches(bs_dl_expected_total(0, 521152), 521152) == 1);
+    CHECK(bs_dl_size_matches(508000, 521152) == 0); /* the old, wrong check */
+    /* resume: expected total = .part bytes + remaining length */
+    CHECK(bs_dl_expected_total(200000, 321152) == 521152);
+    CHECK(bs_dl_size_matches(bs_dl_expected_total(200000, 321152), 521152) == 1);
+    /* no Content-Length: no expectation, the hash alone decides */
+    CHECK(bs_dl_expected_total(0, -1) == -1);
+    CHECK(bs_dl_size_matches(-1, 12345) == 1);
+    /* a genuine truncation still fails */
+    CHECK(bs_dl_size_matches(521152, 521000) == 0);
 
     free(d);
     printf("test_store: %d checks, %d failures\n", checks, failures);

@@ -161,9 +161,11 @@ typedef struct {
     BS_SHA256_CTX sha;
     long long base;        /* bytes already on disk (resume offset) */
     long long written;     /* bytes written by this transfer */
-    long long total_hint;  /* expected size, -1 if unknown */
+    long long cl_seen;     /* last dltotal from xferinfo: this
+                              transfer's Content-Length, -1 unknown */
     int io_error;
     int range_bad;         /* resume answered without a valid 206 */
+    int cap_hit;           /* known total exceeds the 1 GiB cap */
     long http_code;
     BsProgressFn progress;
     void *progress_ctx;
@@ -226,8 +228,14 @@ static int dl_xferinfo(void *clientp, curl_off_t dltotal, curl_off_t dlnow,
         dl_cp("first progress tick (dlnow=%lld)", (long long)dlnow);
     }
     sysUtilCheckCallback();
-    total = d->total_hint > 0 ? d->total_hint
-                              : (dltotal > 0 ? d->base + (long long)dltotal : -1);
+    /* The response's own Content-Length (dltotal on a resumed
+     * transfer counts only the remaining bytes) is the one true
+     * size source - never the store's rounded display label. */
+    if (dltotal >= 0) d->cl_seen = (long long)dltotal;
+    total = dltotal > 0 ? d->base + (long long)dltotal : -1;
+    /* 1 GiB cap, judged on the real Content-Length when known
+     * (dl_write also enforces it on the bytes as they land). */
+    if (total > BS_DL_HARD_CAP) { d->cap_hit = 1; return 1; }
     if (d->progress &&
         d->progress(d->progress_ctx, d->base + (long long)dlnow, total))
         d->cancel = 1;
@@ -261,7 +269,6 @@ static long long hash_existing(const char *part_path, BS_SHA256_CTX *sha) {
 }
 
 int bs_net_download(const char *url, const char *part_path,
-                    long long expected_size,
                     BsProgressFn progress, void *progress_ctx,
                     char sha_hex_out[65]) {
     DlState d;
@@ -273,32 +280,26 @@ int bs_net_download(const char *url, const char *part_path,
     memset(&d, 0, sizeof(d));
     d.progress = progress;
     d.progress_ctx = progress_ctx;
-    d.total_hint = expected_size;
+    d.cl_seen = -1;
     bs_sha256_init(&d.sha);
-    dl_cp("engine enter url=%s part=%s expected=%lld", url, part_path,
-          expected_size);
+    dl_cp("engine enter url=%s part=%s expect=content-length "
+          "(store size label is display only)", url, part_path);
 
-    /* Resume decision: a .part that is a strict prefix of the
-     * expected file resumes; anything else starts over. A .part
-     * that already holds the whole file just gets hashed. */
-    if (expected_size > 0 && stat(part_path, &st) == 0) {
+    /* Resume decision: we no longer know the file's true size up
+     * front (the store label is rounded and untrusted), so any
+     * existing .part is treated as a prefix and resumed with a
+     * Range request; the response's Content-Length then sets the
+     * expectation (base + remaining). A .part that already holds
+     * the whole file gets a 416 back, handled below - its bytes
+     * are already hashed in, and the caller's SHA-256 check is
+     * the authority on whether they are the right bytes. An
+     * unreadable .part starts over (fopen "wb" truncates it). */
+    if (stat(part_path, &st) == 0 && st.st_size > 0) {
         long long have = (long long)st.st_size;
-        if (have == expected_size) {
-            if (hash_existing(part_path, &d.sha) == have) {
-                bs_sha256_final(&d.sha, hash);
-                bs_sha256_hex(hash, sha_hex_out);
-                return BS_DL_OK;
-            }
-            /* Partial hash state must not leak into a fresh
-             * transfer below, or a good download would fail its
-             * own hash check. */
-            bs_sha256_init(&d.sha);
-        } else if (have > 0 && have < expected_size) {
-            if (hash_existing(part_path, &d.sha) == have)
-                d.base = have;
-            else
-                bs_sha256_init(&d.sha); /* unreadable prefix: fresh */
-        }
+        if (hash_existing(part_path, &d.sha) == have)
+            d.base = have;
+        else
+            bs_sha256_init(&d.sha); /* unreadable prefix: fresh */
     }
 
     dl_cp("resume decision done base=%lld", d.base);
@@ -322,7 +323,12 @@ int bs_net_download(const char *url, const char *part_path,
     curl_easy_setopt(c, CURLOPT_LOW_SPEED_TIME, 30L);
     dl_cp("perform begin (connect timeout 10s, total 900s, low-speed abort 512 B/s for 30s)");
     rc = curl_easy_perform(c);
-    curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &d.http_code);
+    {
+        double cl = -1.0;
+        curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &d.http_code);
+        curl_easy_getinfo(c, CURLINFO_CONTENT_LENGTH_DOWNLOAD, &cl);
+        if (cl >= 0.0) d.cl_seen = (long long)(cl + 0.5);
+    }
     dl_cp("perform returned rc=%d http=%ld written=%lld",
           (int)rc, d.http_code, d.written);
     curl_easy_cleanup(c);
@@ -330,14 +336,36 @@ int bs_net_download(const char *url, const char *part_path,
     if (d.cancel) return BS_DL_CANCELLED;
     if (d.io_error) return BS_DL_ERR_IO;
     if (d.range_bad) return BS_DL_ERR_RANGE;
+    if (d.cap_hit) return BS_DL_ERR_SIZE;
     if (rc != CURLE_OK) return BS_DL_ERR_TRANSPORT;
+    /* Resume asked for bytes past the end of the file: the .part
+     * already holds the whole file. Its bytes are hashed in; the
+     * caller's SHA-256 check decides whether they are right. */
+    if (d.base > 0 && d.http_code == 416 && d.written == 0) {
+        dl_cp("resume: 416 - .part already holds the whole file");
+        bs_sha256_final(&d.sha, hash);
+        bs_sha256_hex(hash, sha_hex_out);
+        return BS_DL_OK;
+    }
     if (d.base > 0 && d.http_code != 206) return BS_DL_ERR_RANGE;
     if (d.base == 0 && d.http_code != 200) return BS_DL_ERR_HTTP;
-    /* Chunked responses carry no Content-Length for curl to check
-     * a short body against; the store's published size is the
-     * authority when we have one. */
-    if (expected_size > 0 && d.base + d.written != expected_size)
-        return BS_DL_ERR_SIZE;
+    /* Size check against the response's real Content-Length only:
+     * expected total = .part base + this transfer's length. No
+     * Content-Length (chunked) means no expectation - curl's own
+     * completeness checks plus the SHA-256 decide. The store's
+     * rounded human label is never consulted here. */
+    {
+        long long expected_total = bs_dl_expected_total(d.base, d.cl_seen);
+        if (expected_total >= 0)
+            dl_cp("expect: total %lld bytes (content-length %lld + "
+                  "resume base %lld); have %lld",
+                  expected_total, d.cl_seen, d.base, d.base + d.written);
+        else
+            dl_cp("expect: none (response gave no content-length); "
+                  "have %lld, hash decides", d.base + d.written);
+        if (!bs_dl_size_matches(expected_total, d.base + d.written))
+            return BS_DL_ERR_SIZE;
+    }
     bs_sha256_final(&d.sha, hash);
     bs_sha256_hex(hash, sha_hex_out);
     return BS_DL_OK;

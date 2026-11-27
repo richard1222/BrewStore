@@ -472,6 +472,49 @@ typedef struct {
     int cancel;
 } DlUi;
 
+/* ---------- toast (trophy-popup style) ----------
+ * A small dark panel in the top-right corner, drawn by the app
+ * itself (a real VSH trophy popup is not available to homebrew).
+ * Pure state + expiry: setting a toast never blocks, and every
+ * frame's draw path ends with draw_toast(), so it renders over
+ * the download screen and over whatever screen comes next until
+ * it expires (~4 s). */
+static char g_toast_title[64];
+static char g_toast_msg[160];
+static Uint32 g_toast_until;    /* SDL tick when it hides; 0 = none */
+
+static void toast_show(const char *title, const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(g_toast_msg, sizeof(g_toast_msg), fmt, ap);
+    va_end(ap);
+    snprintf(g_toast_title, sizeof(g_toast_title), "%s", title);
+    g_toast_until = SDL_GetTicks() + 4000;
+    boot_cp("toast: %s / %s", g_toast_title, g_toast_msg);
+}
+
+static void draw_toast(void) {
+    char msg[64];
+    int w = 408, h = 76, x, y;
+    if (!g_toast_until) return;
+    if ((int)(g_toast_until - SDL_GetTicks()) <= 0) {
+        g_toast_until = 0;
+        return;
+    }
+    x = 1280 - w - 24;
+    y = 24;
+    ui_rect(g_screen, x, y, w, h, 0x1f1f1f);
+    ui_rect(g_screen, x, y, w, 2, 0x555555);
+    ui_rect(g_screen, x, y + h - 2, w, 2, 0x555555);
+    ui_rect(g_screen, x, y, 2, h, 0x555555);
+    ui_rect(g_screen, x + w - 2, y, 2, h, 0x555555);
+    ui_rect(g_screen, x, y, 4, h, COL_LINK);
+    ui_text(g_screen, x + 18, y + 10, 18, COL_WHITE, g_toast_title);
+    snprintf(msg, sizeof(msg), "%s", g_toast_msg);
+    if (strlen(msg) > 45) { msg[42] = '.'; msg[43] = '.'; msg[44] = '.'; msg[45] = 0; }
+    ui_text(g_screen, x + 18, y + 40, 18, 0xcccccc, msg);
+}
+
 static void draw_download(const DlUi *d) {
     static const char *const spin[4] = { "|", "/", "-", "\\" };
     SDL_Surface *s = g_screen;
@@ -521,6 +564,7 @@ static void draw_download(const DlUi *d) {
              d->done > 0 ? "Downloading" : "Starting download",
              elapsed / 60, elapsed % 60);
     ui_text(s, 230, 412, 18, COL_INK, line);
+    draw_toast();
     ui_text(s, 230, 448, 18, COL_MUTE,
             "The PKG is SHA-256 verified against the store's hash before it is kept.");
     draw_footer_hints("Circle: cancel - the partial file stays as .part and resumes next time");
@@ -548,9 +592,10 @@ static int dl_progress(void *ctx, long long done, long long total) {
 }
 
 static void do_download(void) {
-    char fname[224], part[1024], finalp[1024], sha[65];
+    char fname[224], part[1024], finalp[1024], sha[65], dispname[128];
     DlUi d;
     int rc, retried = 0;
+    bs_to_display(g_detail->name, dispname, sizeof(dispname));
     boot_cp("download: press registered for %s", g_detail->name);
     if (!g_detail->dl_url[0]) {
         set_msg("This app's page has no downloadable PKG.");
@@ -579,12 +624,15 @@ static void do_download(void) {
     boot_cp("download: mkdir ok");
     memset(&d, 0, sizeof(d));
     d.start_ms = d.last_ms = SDL_GetTicks();
+    toast_show("Download started", "%s", dispname);
     draw_download(&d);
     display_present();
-    boot_cp("download: begin %s -> %s (expect %lld bytes)",
-            g_detail->dl_url, part, g_detail->size_bytes);
+    boot_cp("download: begin %s -> %s (store size label '%s' is "
+            "display only; the size check uses the response "
+            "content-length)", g_detail->dl_url, part,
+            g_detail->size_text);
     for (;;) {
-        rc = bs_net_download(g_detail->dl_url, part, g_detail->size_bytes,
+        rc = bs_net_download(g_detail->dl_url, part,
                              dl_progress, &d, sha);
         if (rc == BS_DL_ERR_RANGE && !retried) {
             retried = 1;
@@ -609,6 +657,11 @@ static void do_download(void) {
                 rc == BS_DL_ERR_SIZE ? "size mismatch - partial deleted" :
                 rc == BS_DL_ERR_IO ? "write error - is the HDD full?" :
                 "network error");
+        toast_show("Download failed", "%s - %s", dispname,
+                   rc == BS_DL_ERR_HTTP ? "HTTP error" :
+                   rc == BS_DL_ERR_SIZE ? "size mismatch" :
+                   rc == BS_DL_ERR_IO ? "write error" :
+                   "network error");
         return;
     }
     if (g_detail->sha256[0] && strcasecmp(sha, g_detail->sha256) != 0) {
@@ -616,6 +669,8 @@ static void do_download(void) {
         boot_cp("download: HASH MISMATCH expected %s got %s",
                 g_detail->sha256, sha);
         set_msg("Hash mismatch - the download was deleted for safety.");
+        toast_show("Download failed", "%s - hash mismatch, deleted",
+                   dispname);
         return;
     }
     remove(finalp);
@@ -626,6 +681,10 @@ static void do_download(void) {
     }
     boot_cp("download: OK %s (sha verified: %s)", finalp,
             g_detail->sha256[0] ? "yes" : "no hash published");
+    if (g_detail->sha256[0])
+        toast_show("Download complete", "%s - SHA-256 verified", dispname);
+    else
+        toast_show("Download complete", "%s", dispname);
     set_msg("Saved %s to /dev_hdd0/packages - install it from Package Manager.", fname);
 }
 
@@ -849,6 +908,7 @@ int main(int argc, char **argv) {
             }
         }
 
+        draw_toast();
         if (display_present()) break;
         if (first_frame) {
             first_frame = 0;

@@ -37,7 +37,13 @@ typedef struct {
     char filename[192];     /* clean display filename (no suffix) */
     char sha256[65];
     char size_text[24];     /* as printed, e.g. "32.2 MB" */
-    long long size_bytes;   /* parsed from size_text, -1 if unknown */
+    long long size_bytes;   /* parsed from size_text, -1 if unknown.
+                               DISPLAY/DIAGNOSTICS ONLY: the store's
+                               label is rounded, so this must never
+                               be used as a download size expectation
+                               or any other pass/fail check - the
+                               engine trusts the response's real
+                               Content-Length and the SHA-256. */
     char desc[BS_DESC_CAP]; /* plain text, tags stripped */
 } BsDetail;
 

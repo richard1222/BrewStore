@@ -35,16 +35,42 @@ typedef int (*BsProgressFn)(void *ctx, long long done, long long total);
                                 caller should delete the .part and retry fresh */
 
 /* Download url to part_path, streaming SHA-256 as bytes land.
- * If part_path already holds a strict prefix of the file (a kept
- * .part from a cancelled run), the transfer resumes with a Range
- * request and the existing bytes are rolled into the hash first.
+ * If part_path already holds bytes from a kept .part (a cancelled
+ * run), the transfer resumes with a Range request and the
+ * existing bytes are rolled into the hash first.
+ *
+ * SIZE CHECK: the only byte-count expectation is the HTTP
+ * response's own Content-Length for this transfer - for a
+ * resumed transfer, the expected total is the .part bytes plus
+ * the remaining Content-Length. When the response carries no
+ * Content-Length there is no size expectation at all. The
+ * store's human size label ("508 KB") is rounded display text:
+ * it is NEVER an expected size and never a pass/fail input (it
+ * once was, and it rejected a perfectly downloaded 521,152-byte
+ * file for not being 508,000 bytes). The SHA-256 comparison
+ * against the store's published hash remains the final
+ * authority on whether a download is kept.
  * On BS_DL_OK, sha_hex_out holds the digest of the whole file;
  * the caller compares it with the store's published hash and only
  * then renames .part to the final name. This function never
  * renames anything itself. */
 int bs_net_download(const char *url, const char *part_path,
-                    long long expected_size,
                     BsProgressFn progress, void *progress_ctx,
                     char sha_hex_out[65]);
+
+/* Pure size-expectation arithmetic, shared by the engine and the
+ * host tests. content_length is the response's Content-Length
+ * for THIS transfer (the remaining bytes when resuming), or -1
+ * when the response gave none. */
+static inline long long bs_dl_expected_total(long long base,
+                                             long long content_length) {
+    return content_length >= 0 ? base + content_length : -1;
+}
+/* 1 when the byte counts agree, or when there is no expectation
+ * (expected_total < 0) and the hash alone decides. */
+static inline int bs_dl_size_matches(long long expected_total,
+                                     long long total_bytes) {
+    return expected_total < 0 || expected_total == total_bytes;
+}
 
 #endif
