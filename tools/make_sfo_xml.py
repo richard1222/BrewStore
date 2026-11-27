@@ -1,7 +1,8 @@
 """Keep the installer and XMB version in sync with the in-app version.
 
-Also pins CATEGORY to TV: Rich wants BrewStore under the XMB's
-TV / Video Services column, not Game (the SDK template's HG)."""
+Also pins CATEGORY to CB: Rich wants BrewStore under the XMB's
+Network column (the TV tag never surfaced it on his console; his
+Network column lists CB apps, e.g. PKGi)."""
 import argparse
 from pathlib import Path
 import re
@@ -25,6 +26,6 @@ for key in ("APP_VER", "VERSION"):
 cat = tree.getroot().find("value[@name='CATEGORY']")
 if cat is None:
     parser.error("SFO template has no CATEGORY")
-cat.text = "TV"
+cat.text = "CB"
 args.output.parent.mkdir(parents=True, exist_ok=True)
 tree.write(args.output, encoding="utf-8", xml_declaration=True)
