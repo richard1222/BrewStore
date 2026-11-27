@@ -13,15 +13,16 @@
  *
  * Hard lessons applied (see PROJECT-BRIEF): SYS_PROCESS_PARAM
  * with a 1 MB stack + heap for every big buffer (SaberFetch),
- * netInitialize before netCtlInit (SaberTemp), free space only
- * via a stat-climbed existing path, one call, advisory only
- * (SaberSync), boot checkpoints from the first line. */
+ * netInitialize before netCtlInit (SaberTemp), NO free-space
+ * query anywhere - sysFsGetFreeSize hung the download path on
+ * Rich's console twice, with a subdirectory path and with the
+ * volume root (SaberSync lesson, final form: do not call it),
+ * boot checkpoints from the first line. */
 #include <SDL.h>
 #include <io/pad.h>
 #include <sys/process.h>
 #include <sys/stat.h>
 #include <sysutil/sysutil.h>
-#include <lv2/sysfs.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -193,34 +194,18 @@ static int ensure_net(void) {
     return -1;
 }
 
-/* Advisory free space on the packages volume. -1 when unknown.
- * Display only; nothing in the app depends on the answer.
- *
- * FREEZE FIX (v1.00 round 2): the first build climbed from
- * /dev_hdd0/packages and called sysFsGetFreeSize on THAT path.
- * On Rich's console, pressing Download then froze before the
- * next checkpoint - the hang sat in this function's query
- * window (every other call in the press path is either pure
- * bounded code or was exercised repeatedly in the same session;
- * this sys_fs PRX call family is also what hung SaberSync in
- * its free-space window on this console). SaberTemp runs the
- * identical call successfully - with the volume root path.
- * So: no climb, no subdirectory - exactly SaberTemp's proven
- * call, sysFsGetFreeSize("/dev_hdd0", ...), wrapped in
- * checkpoints so a recurrence names itself. Free space is a
- * per-volume figure anyway; the packages dir lives on it. */
-static long long advisory_free_bytes(void) {
-    u32 block_size = 0;
-    u64 free_blocks = 0;
-    boot_cp("free: sysfs query begin /dev_hdd0");
-    if (sysFsGetFreeSize("/dev_hdd0", &block_size, &free_blocks) != 0) {
-        boot_cp("free: sysfs query failed");
-        return -1;
-    }
-    boot_cp("free: sysfs ok block=%u free_blocks=%llu",
-            (unsigned)block_size, (unsigned long long)free_blocks);
-    return (long long)block_size * (long long)free_blocks;
-}
+/* NO free-space query, by design (v1.00 round 3): the detail
+ * page used to show advisory HDD free space via
+ * sysFsGetFreeSize. That call hung BrewStore's download path
+ * on Rich's console TWICE - first with the /dev_hdd0/packages
+ * subdirectory path, then with the volume-root "/dev_hdd0"
+ * path that works in SaberTemp's context. The checkpoints
+ * caught it both times: "query begin" printed, the answer
+ * never came back, no .part file was ever created. The figure
+ * was display-only decoration, so the call is GONE - not
+ * replaced, not worked around. The detail page shows the
+ * store's file size; nothing here asks the filesystem how
+ * full the drive is. Do not re-add a free-space query. */
 
 /* ---------- fetching ---------- */
 
@@ -485,12 +470,14 @@ typedef struct {
     long long last_done;
     double speed;
     int cancel;
-    long long free_bytes;
 } DlUi;
 
 static void draw_download(const DlUi *d) {
+    static const char *const spin[4] = { "|", "/", "-", "\\" };
     SDL_Surface *s = g_screen;
     char line[256], disp[256];
+    Uint32 now = SDL_GetTicks();
+    unsigned elapsed = (now - d->start_ms) / 1000;
     int pct = 0;
     draw_header("Downloading");
     ui_rect(s, 190, 190, 900, 300, COL_PANEL);
@@ -499,27 +486,42 @@ static void draw_download(const DlUi *d) {
     bs_to_display(g_detail->name, disp, sizeof(disp));
     if (strlen(disp) > 44) { disp[44] = '.'; disp[45] = '.'; disp[46] = '.'; disp[47] = 0; }
     snprintf(line, sizeof(line), "%s v%s", disp, g_detail->version);
-    ui_text(s, 230, 216, 26, COL_INK, line);
-    ui_text(s, 230, 258, 18, COL_MUTE,
+    ui_text(s, 230, 212, 26, COL_INK, line);
+    ui_text(s, 230, 252, 18, COL_MUTE,
             g_detail->filename[0] ? g_detail->filename : "package.pkg");
-    ui_text(s, 230, 282, 18, COL_FAINT, "Saving to /dev_hdd0/packages");
+    ui_text(s, 230, 276, 18, COL_FAINT, "Saving to /dev_hdd0/packages");
+    /* Big progress bar. With a known total it fills by percent;
+     * without one, a block sweeps back and forth so the screen
+     * visibly works from the first frame. */
     if (d->total > 0) pct = (int)(d->done * 100 / d->total);
-    ui_rect(s, 230, 322, 820, 22, COL_HEAD);
-    if (pct > 0) ui_rect(s, 230, 322, 820 * pct / 100, 22, COL_LINK);
-    if (d->total > 0)
-        snprintf(line, sizeof(line), "%d%% - %.1f / %.1f MB - %.1f MB/s",
-                 pct, d->done / 1048576.0, d->total / 1048576.0,
-                 d->speed / 1048576.0);
-    else
-        snprintf(line, sizeof(line), "%.1f MB downloaded", d->done / 1048576.0);
-    ui_text(s, 230, 360, 18, COL_INK, line);
-    if (d->free_bytes >= 0) {
-        char fs[32];
-        bs_format_size(d->free_bytes, fs, sizeof(fs));
-        snprintf(line, sizeof(line), "Free space on HDD: %s", fs);
-        ui_text(s, 230, 392, 18, COL_MUTE, line);
+    ui_rect(s, 230, 304, 820, 38, COL_HEAD);
+    if (d->total > 0) {
+        if (pct > 0) ui_rect(s, 230, 304, 820 * pct / 100, 38, COL_LINK);
+    } else {
+        int off = (int)((now / 8) % 640);
+        if (off > 320) off = 640 - off;
+        ui_rect(s, 230 + off, 304, 180, 38, COL_LINK);
     }
-    ui_text(s, 230, 428, 18, COL_MUTE,
+    if (d->total > 0) {
+        snprintf(line, sizeof(line), "%d%%", pct);
+        ui_text(s, 230, 354, 42, COL_LINK, line);
+        snprintf(line, sizeof(line), "%.1f / %.1f MB - %.1f MB/s",
+                 d->done / 1048576.0, d->total / 1048576.0,
+                 d->speed / 1048576.0);
+        ui_text(s, 420, 368, 18, COL_INK, line);
+    } else {
+        snprintf(line, sizeof(line), "%.1f MB downloaded", d->done / 1048576.0);
+        ui_text(s, 230, 362, 18, COL_INK, line);
+    }
+    /* Spinner + elapsed: the screen must visibly change on every
+     * repaint, even before the first byte arrives, so a working
+     * download never looks like a frozen detail page again. */
+    snprintf(line, sizeof(line), "%s %s - elapsed %u:%02u",
+             spin[(now / 250) % 4],
+             d->done > 0 ? "Downloading" : "Starting download",
+             elapsed / 60, elapsed % 60);
+    ui_text(s, 230, 412, 18, COL_INK, line);
+    ui_text(s, 230, 448, 18, COL_MUTE,
             "The PKG is SHA-256 verified against the store's hash before it is kept.");
     draw_footer_hints("Circle: cancel - the partial file stays as .part and resumes next time");
 }
@@ -577,7 +579,6 @@ static void do_download(void) {
     boot_cp("download: mkdir ok");
     memset(&d, 0, sizeof(d));
     d.start_ms = d.last_ms = SDL_GetTicks();
-    d.free_bytes = advisory_free_bytes();
     draw_download(&d);
     display_present();
     boot_cp("download: begin %s -> %s (expect %lld bytes)",

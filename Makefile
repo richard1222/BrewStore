@@ -15,7 +15,7 @@ CFLAGS += -std=gnu99 -O2 -Wall -Wextra -ffunction-sections -fdata-sections $(MAC
 CPPFLAGS += -MMD -MP
 CPPFLAGS += -DBS_PS3 -DNL_NATIVE_DISPLAY
 LDFLAGS += $(LIBPSL1GHT_LIB) -L$(PORTLIBS)/lib -Wl,--gc-sections
-LDLIBS := -lSDL2 -lfreetype -lz -lgcm_sys -lrsx -lsysutil -lio -laudio -lrt -llv2 -lm -lcurl -lmbedtls -lmbedx509 -lmbedcrypto -lnet -lnetctl -lsysfs -lsysmodule
+LDLIBS := -lSDL2 -lfreetype -lz -lgcm_sys -lrsx -lsysutil -lio -laudio -lrt -llv2 -lm -lcurl -lmbedtls -lmbedx509 -lmbedcrypto -lnet -lnetctl -lsysmodule
 OBJECTS := $(addprefix $(BUILDDIR)/,main.o store.o net.o sha256.o osk.o log.o runtime.o ui.o display.o)
 .PHONY: all pkg host-test
 all: $(TARGET).self
