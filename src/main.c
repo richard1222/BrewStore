@@ -193,30 +193,32 @@ static int ensure_net(void) {
     return -1;
 }
 
-/* Advisory free space on the packages volume, the SaberSync-safe
- * way: stat-climb to a path that provably exists, then exactly
- * ONE sysFsGetFreeSize call on it. -1 when unknown. Display only;
- * nothing in the app depends on the answer. */
+/* Advisory free space on the packages volume. -1 when unknown.
+ * Display only; nothing in the app depends on the answer.
+ *
+ * FREEZE FIX (v1.00 round 2): the first build climbed from
+ * /dev_hdd0/packages and called sysFsGetFreeSize on THAT path.
+ * On Rich's console, pressing Download then froze before the
+ * next checkpoint - the hang sat in this function's query
+ * window (every other call in the press path is either pure
+ * bounded code or was exercised repeatedly in the same session;
+ * this sys_fs PRX call family is also what hung SaberSync in
+ * its free-space window on this console). SaberTemp runs the
+ * identical call successfully - with the volume root path.
+ * So: no climb, no subdirectory - exactly SaberTemp's proven
+ * call, sysFsGetFreeSize("/dev_hdd0", ...), wrapped in
+ * checkpoints so a recurrence names itself. Free space is a
+ * per-volume figure anyway; the packages dir lives on it. */
 static long long advisory_free_bytes(void) {
-    char path[256];
-    struct stat st;
     u32 block_size = 0;
     u64 free_blocks = 0;
-    snprintf(path, sizeof(path), "%s", BS_PACKAGES_DIR);
-    while (path[0]) {
-        char *slash;
-        if (stat(path, &st) == 0) break;
-        slash = strrchr(path, '/');
-        if (!slash || slash == path) {
-            if (slash) slash[1] = 0;
-            else break;
-            if (stat(path, &st) == 0) break;
-            break;
-        }
-        *slash = 0;
+    boot_cp("free: sysfs query begin /dev_hdd0");
+    if (sysFsGetFreeSize("/dev_hdd0", &block_size, &free_blocks) != 0) {
+        boot_cp("free: sysfs query failed");
+        return -1;
     }
-    if (!path[0] || stat(path, &st) != 0) return -1;
-    if (sysFsGetFreeSize(path, &block_size, &free_blocks) != 0) return -1;
+    boot_cp("free: sysfs ok block=%u free_blocks=%llu",
+            (unsigned)block_size, (unsigned long long)free_blocks);
     return (long long)block_size * (long long)free_blocks;
 }
 
@@ -547,6 +549,7 @@ static void do_download(void) {
     char fname[224], part[1024], finalp[1024], sha[65];
     DlUi d;
     int rc, retried = 0;
+    boot_cp("download: press registered for %s", g_detail->name);
     if (!g_detail->dl_url[0]) {
         set_msg("This app's page has no downloadable PKG.");
         return;
@@ -555,6 +558,7 @@ static void do_download(void) {
     bs_sanitize_filename(g_detail->filename[0] ? g_detail->filename
                                                : "download.pkg",
                          fname, sizeof(fname));
+    boot_cp("download: filename ok %s", fname);
     {
         size_t n = strlen(fname);
         if (n < 4 || strcasecmp(fname + n - 4, ".pkg") != 0) {
@@ -568,7 +572,9 @@ static void do_download(void) {
         set_msg("Download path too long.");
         return;
     }
+    boot_cp("download: paths ok part=%s", part);
     mkdir(BS_PACKAGES_DIR, 0777); /* normally exists; harmless if so */
+    boot_cp("download: mkdir ok");
     memset(&d, 0, sizeof(d));
     d.start_ms = d.last_ms = SDL_GetTicks();
     d.free_bytes = advisory_free_bytes();
@@ -588,6 +594,7 @@ static void do_download(void) {
         }
         break;
     }
+    boot_cp("download: engine returned rc=%d", rc);
     if (rc == BS_DL_CANCELLED) {
         boot_cp("download: cancelled at %lld bytes", d.done);
         set_msg("Download cancelled. The partial file stays as .part and will resume next time.");

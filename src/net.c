@@ -1,6 +1,7 @@
 #include "net.h"
 #include "sha256.h"
 #include "version.h"
+#include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -12,6 +13,27 @@
 
 static int g_net_ready;
 static char g_ca_bundle[768];
+
+/* Download-path checkpoints: raw stdio appends to the app log,
+ * the same discipline as main.c's boot_cp (no mutex, no SDL -
+ * nothing in the checkpoint path may itself be able to block).
+ * Used to bracket every step of the press -> transfer window so
+ * any hang names its step in brewstore.log. */
+static void dl_cp(const char *fmt, ...) {
+    char line[640];
+    va_list ap;
+    FILE *f;
+    va_start(ap, fmt);
+    vsnprintf(line, sizeof(line), fmt, ap);
+    va_end(ap);
+    f = fopen(BS_LOG_PATH, "a");
+    if (f) {
+        fputs("dl: ", f);
+        fputs(line, f);
+        fputc('\n', f);
+        fclose(f);
+    }
+}
 
 /* The store sits behind Cloudflare bot filtering: a bare
  * app-named agent is a good way to earn a 403, so store requests
@@ -146,6 +168,8 @@ typedef struct {
     BsProgressFn progress;
     void *progress_ctx;
     int cancel;
+    int logged_first_write;
+    int logged_first_progress;
 } DlState;
 
 static size_t dl_header(void *ptr, size_t size, size_t nmemb, void *userdata) {
@@ -180,6 +204,10 @@ static size_t dl_header(void *ptr, size_t size, size_t nmemb, void *userdata) {
 static size_t dl_write(void *ptr, size_t size, size_t nmemb, void *userdata) {
     DlState *d = (DlState *)userdata;
     size_t n = size * nmemb;
+    if (!d->logged_first_write) {
+        d->logged_first_write = 1;
+        dl_cp("first byte arrived (%u bytes in first chunk)", (unsigned)n);
+    }
     if (d->range_bad) return 0;
     if (d->base + d->written + (long long)n > BS_DL_HARD_CAP) return 0;
     if (fwrite(ptr, 1, n, d->f) != n) { d->io_error = 1; return 0; }
@@ -193,6 +221,10 @@ static int dl_xferinfo(void *clientp, curl_off_t dltotal, curl_off_t dlnow,
     DlState *d = (DlState *)clientp;
     long long total;
     (void)ultotal; (void)ulnow;
+    if (!d->logged_first_progress) {
+        d->logged_first_progress = 1;
+        dl_cp("first progress tick (dlnow=%lld)", (long long)dlnow);
+    }
     sysUtilCheckCallback();
     total = d->total_hint > 0 ? d->total_hint
                               : (dltotal > 0 ? d->base + (long long)dltotal : -1);
@@ -208,8 +240,10 @@ static int dl_xferinfo(void *clientp, curl_off_t dltotal, curl_off_t dlnow,
 static long long hash_existing(const char *part_path, BS_SHA256_CTX *sha) {
     unsigned char chunk[65536];
     long long total = 0;
-    FILE *f = fopen(part_path, "rb");
-    if (!f) return -1;
+    FILE *f;
+    dl_cp("hashing existing .part %s", part_path);
+    f = fopen(part_path, "rb");
+    if (!f) { dl_cp("hash existing: open failed"); return -1; }
     for (;;) {
         size_t n = fread(chunk, 1, sizeof(chunk), f);
         if (n > 0) {
@@ -217,11 +251,12 @@ static long long hash_existing(const char *part_path, BS_SHA256_CTX *sha) {
             total += (long long)n;
         }
         if (n < sizeof(chunk)) {
-            if (ferror(f)) { fclose(f); return -1; }
+            if (ferror(f)) { fclose(f); dl_cp("hash existing: read error"); return -1; }
             break;
         }
     }
     fclose(f);
+    dl_cp("hash existing done %lld bytes", total);
     return total;
 }
 
@@ -240,6 +275,8 @@ int bs_net_download(const char *url, const char *part_path,
     d.progress_ctx = progress_ctx;
     d.total_hint = expected_size;
     bs_sha256_init(&d.sha);
+    dl_cp("engine enter url=%s part=%s expected=%lld", url, part_path,
+          expected_size);
 
     /* Resume decision: a .part that is a strict prefix of the
      * expected file resumes; anything else starts over. A .part
@@ -264,10 +301,13 @@ int bs_net_download(const char *url, const char *part_path,
         }
     }
 
+    dl_cp("resume decision done base=%lld", d.base);
     d.f = fopen(part_path, d.base > 0 ? "ab" : "wb");
-    if (!d.f) return BS_DL_ERR_IO;
+    if (!d.f) { dl_cp("fopen failed for %s", part_path); return BS_DL_ERR_IO; }
+    dl_cp("file created/opened %s (mode %s)", part_path,
+          d.base > 0 ? "append" : "write");
     c = easy_new(url, 900L);
-    if (!c) { fclose(d.f); return BS_DL_ERR_TRANSPORT; }
+    if (!c) { fclose(d.f); dl_cp("curl init failed"); return BS_DL_ERR_TRANSPORT; }
     if (d.base > 0)
         curl_easy_setopt(c, CURLOPT_RESUME_FROM_LARGE, (curl_off_t)d.base);
     curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, dl_write);
@@ -280,8 +320,11 @@ int bs_net_download(const char *url, const char *part_path,
     /* Abort a stalled (not merely slow) transfer. */
     curl_easy_setopt(c, CURLOPT_LOW_SPEED_LIMIT, 512L);
     curl_easy_setopt(c, CURLOPT_LOW_SPEED_TIME, 30L);
+    dl_cp("perform begin (connect timeout 10s, total 900s, low-speed abort 512 B/s for 30s)");
     rc = curl_easy_perform(c);
     curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &d.http_code);
+    dl_cp("perform returned rc=%d http=%ld written=%lld",
+          (int)rc, d.http_code, d.written);
     curl_easy_cleanup(c);
     if (fclose(d.f) != 0 && rc == CURLE_OK) rc = CURLE_WRITE_ERROR;
     if (d.cancel) return BS_DL_CANCELLED;
