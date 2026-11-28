@@ -20,6 +20,15 @@ void bs_net_shutdown(void);
  * http_code receives the final status when non-NULL. */
 int bs_net_fetch(const char *url, char *buf, unsigned long cap, long *http_code);
 
+/* GET url into a fresh malloc'd buffer (binary-safe; used for
+ * screenshots). The transfer aborts once it exceeds cap bytes.
+ * Returns 0 when an HTTP response arrived (any status; check
+ * *http_code), -1 on transport failure, -2 when the body exceeded
+ * cap. On 0, *out owns the buffer (caller frees) and *len_out is
+ * its length. On failure *out is NULL. */
+int bs_net_fetch_mem(const char *url, unsigned char **out,
+                     size_t *len_out, size_t cap, long *http_code);
+
 /* Progress callback during a PKG download: done/total are the
  * WHOLE file's numbers (a resumed transfer reports its offset
  * included). total is -1 when unknown. Return nonzero to cancel. */

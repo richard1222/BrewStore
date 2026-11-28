@@ -147,7 +147,7 @@ void bs_html_to_text(const char *in, char *out, size_t cap) {
                 char dec[8];
                 size_t used = 0;
                 if (entity_value(p + 1, (size_t)(semi - p - 1), dec, &used)) {
-                    if (pending_nl && o > 0) { out[o++] = '\n'; pending_nl = 0; pending_space = 0; }
+                    if (pending_nl) { if (o > 0) out[o++] = '\n'; pending_nl = 0; pending_space = 0; }
                     else if (pending_space && o > 0 && out[o - 1] != ' ' && out[o - 1] != '\n') out[o++] = ' ';
                     pending_space = 0;
                     if (o + used >= cap) break;
@@ -157,7 +157,7 @@ void bs_html_to_text(const char *in, char *out, size_t cap) {
                     continue;
                 }
             }
-            if (pending_nl && o > 0) { out[o++] = '\n'; pending_nl = 0; pending_space = 0; }
+            if (pending_nl) { if (o > 0) out[o++] = '\n'; pending_nl = 0; pending_space = 0; }
             out[o++] = *p++;
             continue;
         }
@@ -167,7 +167,7 @@ void bs_html_to_text(const char *in, char *out, size_t cap) {
             p++;
             continue;
         }
-        if (pending_nl && o > 0) { out[o++] = '\n'; pending_nl = 0; pending_space = 0; }
+        if (pending_nl) { if (o > 0) out[o++] = '\n'; pending_nl = 0; pending_space = 0; }
         else if (pending_space && o > 0 && out[o - 1] != ' ' && out[o - 1] != '\n') out[o++] = ' ';
         pending_space = 0;
         out[o++] = *p++;
@@ -332,6 +332,14 @@ void bs_url_encode(const char *in, char *out, size_t cap) {
     out[o] = 0;
 }
 
+static const char *sort_param(int sort) {
+    switch (sort) {
+    case BS_SORT_AZ: return "az";
+    case BS_SORT_TOP: return "top";
+    default: return NULL; /* newest: the site's default, no param */
+    }
+}
+
 static int build_url(char *out, size_t cap, const char *path, int page) {
     int n;
     if (page > 1)
@@ -341,25 +349,47 @@ static int build_url(char *out, size_t cap, const char *path, int page) {
     return (n < 0 || (size_t)n >= cap) ? -1 : 0;
 }
 
-int bs_url_category(char *out, size_t cap, const char *cat_slug, int page) {
-    char path[160];
+int bs_url_category(char *out, size_t cap, const char *cat_slug, int page, int sort) {
+    char path[224];
+    const char *sp = sort_param(sort);
     if (!cat_slug || !cat_slug[0]) return -1;
+    if (sp) {
+        if (snprintf(path, sizeof(path), "/ps3/%s/?sort=%s", cat_slug, sp)
+                >= (int)sizeof(path))
+            return -1;
+        if (page > 1) {
+            /* keep ?page= first so the shape matches the site's
+             * own pagination links */
+            if (snprintf(path, sizeof(path), "/ps3/%s/?page=%d&sort=%s",
+                         cat_slug, page, sp) >= (int)sizeof(path))
+                return -1;
+            return build_url(out, cap, path, 1);
+        }
+        return build_url(out, cap, path, 1);
+    }
     if (snprintf(path, sizeof(path), "/ps3/%s/", cat_slug) >= (int)sizeof(path))
         return -1;
     return build_url(out, cap, path, page);
 }
 
-int bs_url_search(char *out, size_t cap, const char *query, int page) {
-    char enc[512], path[600];
+int bs_url_search(char *out, size_t cap, const char *query, int page, int sort) {
+    char enc[512], path[640];
+    const char *sp = sort_param(sort);
     bs_url_encode(query ? query : "", enc, sizeof(enc));
     if (snprintf(path, sizeof(path), "/ps3/search/?q=%s", enc) >= (int)sizeof(path))
         return -1;
     if (page > 1) {
         /* search pagination keeps the query: ?q=..&page=N */
-        char full[640];
+        char full[704];
         if (snprintf(full, sizeof(full), "%s&page=%d", path, page) >= (int)sizeof(full))
             return -1;
-        return build_url(out, cap, full, 1);
+        copy_cstr(path, sizeof(path), full);
+    }
+    if (sp) {
+        char full[704];
+        if (snprintf(full, sizeof(full), "%s&sort=%s", path, sp) >= (int)sizeof(full))
+            return -1;
+        copy_cstr(path, sizeof(path), full);
     }
     return build_url(out, cap, path, 1);
 }
@@ -454,6 +484,31 @@ int bs_parse_list(const char *html, BsRow *rows, int max_rows) {
                 trim(r->date);
             }
         }
+        /* downloads (v1.02): the meta line continues after a
+         * <br> with "229 downloads - 127 on GitHub" (or only a
+         * GitHub count, when the here-count is absent). Keep
+         * just the here-count text; anything else stays "". */
+        q = find_in(row, row_end, "<div class=\"m\">");
+        if (q) {
+            const char *br = find_in(q, row_end, "<br>");
+            if (br) {
+                const char *e = find_in(br, row_end, "</div>");
+                if (e && e > br) {
+                    char raw[128], txt[128];
+                    const char *dl;
+                    copy_span(raw, sizeof(raw), br, e);
+                    bs_html_to_text(raw, txt, sizeof(txt));
+                    dl = strstr(txt, " download");
+                    if (dl) {
+                        const char *stop = dl + strlen(" download");
+                        if (*stop == 's') stop++;
+                        copy_span(r->downloads, sizeof(r->downloads),
+                                  txt, stop);
+                        trim(r->downloads);
+                    }
+                }
+            }
+        }
         if (r->slug[0] && r->name[0]) count++;
         p = row + 10;
     }
@@ -463,7 +518,12 @@ int bs_parse_list(const char *html, BsRow *rows, int max_rows) {
 int bs_list_has_next(const char *html, int cur_page) {
     char needle[40];
     if (!html) return 0;
+    /* The site's pagination links put page= first (?page=2), but
+     * sorted views may append it after other parameters
+     * (&page=2) - accept both shapes. */
     snprintf(needle, sizeof(needle), "?page=%d", cur_page + 1);
+    if (strstr(html, needle) != NULL) return 1;
+    snprintf(needle, sizeof(needle), "&page=%d", cur_page + 1);
     return strstr(html, needle) != NULL;
 }
 
@@ -578,6 +638,78 @@ int bs_parse_detail(const char *html, BsDetail *out) {
         }
     }
 
+    /* downloads count (v1.02): the header meta reads
+     * "<b>551</b> downloads here, <b>102</b> on GitHub". Keep
+     * the here-count as "551 downloads". */
+    {
+        const char *dh = find_in(html, end, "downloads here");
+        int singular = 0;
+        if (!dh) { dh = find_in(html, end, "download here"); singular = 1; }
+        if (dh) {
+            const char *b = dh;
+            /* The number sits in the <b> immediately before the
+             * text (a dozen chars back in the real markup); bound
+             * the walk so a "download here" in description prose
+             * can never pair with a distant bold tag. */
+            while (b > html && dh - b < 48
+                   && !(b[0] == '<' && b[1] == 'b' && b[2] == '>'))
+                b--;
+            if (b[0] == '<' && b[1] == 'b' && b[2] == '>' && dh - b < 48) {
+                const char *s = b + 3;
+                const char *e = find_in(s, dh + 1, "</b>");
+                if (e) {
+                    char num[24];
+                    copy_span(num, sizeof(num), s, e);
+                    trim(num);
+                    if (num[0])
+                        snprintf(out->downloads_text,
+                                 sizeof(out->downloads_text), "%s %s",
+                                 num, singular ? "download" : "downloads");
+                }
+            }
+        }
+    }
+
+    /* screenshots (v1.02): the <div class="shots"> section holds
+     * one <figure> per shot with an <img src> thumbnail named
+     * "<hash>-t.png"; the full-size file is the same name
+     * without the "-t" (verified in recon B0.2 against the live
+     * store). The empty state has no <img> at all, so it yields
+     * zero shots naturally. Section bound: the next <h2. */
+    {
+        const char *sh = find_in(html, end, "class=\"shots\"");
+        if (sh) {
+            const char *sec_end = find_in(sh, end, "<h2");
+            const char *p = sh;
+            if (!sec_end) sec_end = end;
+            while (out->shot_count < BS_MAX_SHOTS) {
+                const char *im = find_in(p, sec_end, "<img src=\"");
+                const char *s, *e;
+                char url[256];
+                if (!im) break;
+                s = im + strlen("<img src=\"");
+                e = find_in(s, sec_end, "\"");
+                if (!e) break;
+                if (s[0] == '/')
+                    snprintf(url, sizeof(url), BS_STORE_HOST "%.*s",
+                             (int)(e - s), s);
+                else
+                    copy_span(url, sizeof(url), s, e);
+                /* strip the thumbnail "-t" before the extension */
+                {
+                    char *dot = strrchr(url, '.');
+                    if (dot && dot - url >= 2
+                        && dot[-2] == '-' && dot[-1] == 't')
+                        memmove(dot - 2, dot, strlen(dot) + 1);
+                }
+                copy_cstr(out->shots[out->shot_count],
+                          sizeof(out->shots[out->shot_count]), url);
+                out->shot_count++;
+                p = e;
+            }
+        }
+    }
+
     /* description: the notes-text div's own content. Its end is
      * found by div-depth counting so trailing page sections
      * (screenshots, versions links) stay out of the text. */
@@ -619,4 +751,101 @@ int bs_parse_detail(const char *html, BsDetail *out) {
         }
     }
     return 0;
+}
+
+/* ---------- v1.02 helpers: matching, dates, ETA ---------- */
+
+void bs_name_norm(const char *in, char *out, size_t cap) {
+    char fold[512];
+    size_t o = 0;
+    int pending_sep = 0;
+    const char *p;
+    if (!out || cap == 0) return;
+    out[0] = 0;
+    if (!in) return;
+    bs_to_display(in, fold, sizeof(fold));
+    for (p = fold; *p; p++) {
+        unsigned char c = (unsigned char)*p;
+        if (c >= 'A' && c <= 'Z') c = (unsigned char)(c + ('a' - 'A'));
+        if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) {
+            if (pending_sep && o > 0 && o + 1 < cap) out[o++] = ' ';
+            pending_sep = 0;
+            if (o + 1 < cap) out[o++] = (char)c;
+        } else {
+            pending_sep = 1;
+        }
+    }
+    out[o] = 0;
+}
+
+int bs_date_key(const char *date, int *yyyymmdd) {
+    static const char *const months[12] = {
+        "jan", "feb", "mar", "apr", "may", "jun",
+        "jul", "aug", "sep", "oct", "nov", "dec"
+    };
+    int y = 0, m = 0, d = 0;
+    const char *p;
+    if (!date || !yyyymmdd) return 0;
+    p = date;
+    while (*p == ' ') p++;
+    /* ISO: yyyy-mm-dd */
+    if (p[0] >= '0' && p[0] <= '9' && p[1] && p[2] && p[3]
+        && p[4] == '-' && p[5] && p[6] && p[7] == '-') {
+        y = (p[0] - '0') * 1000 + (p[1] - '0') * 100
+          + (p[2] - '0') * 10 + (p[3] - '0');
+        m = (p[5] - '0') * 10 + (p[6] - '0');
+        d = (p[8] - '0') * 10 + (p[9] - '0');
+    } else {
+        /* Human: "Nov 26, 2026" (day may be 1 or 2 digits) */
+        char mon[4];
+        int i;
+        if (!p[0] || !p[1] || !p[2]) return 0;
+        for (i = 0; i < 3; i++) {
+            char c = p[i];
+            if (c >= 'A' && c <= 'Z') c = (char)(c + ('a' - 'A'));
+            mon[i] = c;
+        }
+        mon[3] = 0;
+        for (i = 0; i < 12; i++)
+            if (strcmp(mon, months[i]) == 0) m = i + 1;
+        if (!m) return 0;
+        p += 3;
+        while (*p == ' ') p++;
+        if (*p < '0' || *p > '9') return 0;
+        while (*p >= '0' && *p <= '9') { d = d * 10 + (*p - '0'); p++; }
+        if (*p != ',') return 0;
+        p++;
+        while (*p == ' ') p++;
+        if (!p[0] || !p[1] || !p[2] || !p[3]) return 0;
+        for (i = 0; i < 4; i++) {
+            if (p[i] < '0' || p[i] > '9') return 0;
+            y = y * 10 + (p[i] - '0');
+        }
+    }
+    if (y < 1990 || y > 2100 || m < 1 || m > 12 || d < 1 || d > 31)
+        return 0;
+    *yyyymmdd = y * 10000 + m * 100 + d;
+    return 1;
+}
+
+void bs_eta_text(long long done, long long total, double rate,
+                 char *out, size_t cap) {
+    char rbuf[24];
+    if (!out || cap == 0) return;
+    out[0] = 0;
+    if (rate < 1024.0) return; /* too slow to quote honestly */
+    bs_format_size((long long)(rate + 0.5), rbuf, sizeof(rbuf));
+    if (total > 0 && done < total) {
+        double remain_s = (double)(total - done) / rate;
+        long long secs = (long long)(remain_s + 0.999); /* round up */
+        if (secs < 1) secs = 1;
+        if (secs < 60)
+            snprintf(out, cap, "%s/s - ~%lld s left", rbuf, secs);
+        else {
+            long long mins = (secs + 59) / 60;
+            snprintf(out, cap, "%s/s - ~%lld min left", rbuf, mins);
+        }
+    } else {
+        snprintf(out, cap, "%s/s", rbuf);
+    }
 }

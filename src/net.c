@@ -3,6 +3,7 @@
 #include "version.h"
 #include <stdarg.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <curl/curl.h>
@@ -150,6 +151,69 @@ int bs_net_fetch(const char *url, char *buf, unsigned long cap, long *http_code)
     curl_slist_free_all(hdr);
     curl_easy_cleanup(c);
     return rc == CURLE_OK ? 0 : -1;
+}
+
+/* ---------- capped binary fetches (screenshots) ---------- */
+
+typedef struct {
+    unsigned char *buf;
+    size_t len, cap, limit;
+    int over;
+} GrowBuf;
+
+static size_t grow_write(void *ptr, size_t size, size_t nmemb, void *userdata) {
+    GrowBuf *m = (GrowBuf *)userdata;
+    size_t n = size * nmemb;
+    if (m->len + n > m->limit) { m->over = 1; return 0; }
+    if (m->len + n > m->cap) {
+        size_t want = m->cap ? m->cap : 65536;
+        unsigned char *nb;
+        while (want < m->len + n) want *= 2;
+        nb = (unsigned char *)realloc(m->buf, want);
+        if (!nb) { m->over = 1; return 0; }
+        m->buf = nb;
+        m->cap = want;
+    }
+    memcpy(m->buf + m->len, ptr, n);
+    m->len += n;
+    return n;
+}
+
+int bs_net_fetch_mem(const char *url, unsigned char **out,
+                     size_t *len_out, size_t cap, long *http_code) {
+    GrowBuf mem;
+    CURL *c;
+    CURLcode rc;
+    if (!g_net_ready || !url || !out || !len_out || cap == 0) return -1;
+    *out = NULL;
+    *len_out = 0;
+    memset(&mem, 0, sizeof(mem));
+    mem.limit = cap;
+    c = easy_new(url, 60L);
+    if (!c) return -1;
+    curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, grow_write);
+    curl_easy_setopt(c, CURLOPT_WRITEDATA, &mem);
+    curl_easy_setopt(c, CURLOPT_NOPROGRESS, 0L);
+    curl_easy_setopt(c, CURLOPT_PROGRESSFUNCTION, progress_idle);
+    rc = curl_easy_perform(c);
+    if (rc == CURLE_OK && http_code)
+        curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, http_code);
+    curl_easy_cleanup(c);
+    if (mem.over) {
+        free(mem.buf);
+        return -2;
+    }
+    if (rc != CURLE_OK) {
+        free(mem.buf);
+        return -1;
+    }
+    if (!mem.buf) {
+        mem.buf = (unsigned char *)malloc(1);
+        if (!mem.buf) return -1;
+    }
+    *out = mem.buf;
+    *len_out = mem.len;
+    return 0;
 }
 
 /* ---------- PKG downloads ---------- */

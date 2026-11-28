@@ -26,7 +26,12 @@ typedef struct {
     char author[128];
     char category[64];
     char date[40];
+    char downloads[32];     /* v1.02: "229 downloads" (the store's
+                               own here-count from the row's meta
+                               line), "" when the row carries none */
 } BsRow;
+
+#define BS_MAX_SHOTS 8
 
 typedef struct {
     char name[160];
@@ -36,6 +41,11 @@ typedef struct {
     char dl_url[512];
     char filename[192];     /* clean display filename (no suffix) */
     char sha256[65];
+    char downloads_text[48]; /* v1.02: "551 downloads" from the
+                               detail header, "" when absent */
+    char shots[BS_MAX_SHOTS][256]; /* v1.02: full-size screenshot
+                               URLs (absolute), store order */
+    int shot_count;
     char size_text[24];     /* as printed, e.g. "32.2 MB" */
     long long size_bytes;   /* parsed from size_text, -1 if unknown.
                                DISPLAY/DIAGNOSTICS ONLY: the store's
@@ -59,9 +69,14 @@ int bs_list_has_next(const char *html, int cur_page);
  * absent stay empty; desc may be empty without failing. */
 int bs_parse_detail(const char *html, BsDetail *out);
 
+/* Sort orders, mapped to the store's own sort=new|az|top query
+ * values (BS_SORT_NEW emits no parameter: newest is the site's
+ * default). */
+enum { BS_SORT_NEW = 0, BS_SORT_AZ = 1, BS_SORT_TOP = 2 };
+
 /* URL builders. Return 0 on success, -1 if out is too small. */
-int bs_url_category(char *out, size_t cap, const char *cat_slug, int page);
-int bs_url_search(char *out, size_t cap, const char *query, int page);
+int bs_url_category(char *out, size_t cap, const char *cat_slug, int page, int sort);
+int bs_url_search(char *out, size_t cap, const char *query, int page, int sort);
 int bs_url_detail(char *out, size_t cap, const char *slug);
 
 /* Helpers (all pure, all bounded). */
@@ -82,5 +97,23 @@ void bs_sanitize_filename(const char *in, char *out, size_t cap);
  * can draw: common punctuation/accents get ASCII stand-ins,
  * anything else becomes '?'. Tabs become spaces. */
 void bs_to_display(const char *in, char *out, size_t cap);
+/* v1.02: normalize a name for matching (update checker, author
+ * filter): display-fold, lowercase, every run of non-[a-z0-9]
+ * becomes one space, trimmed. "Neon-Lounge!" and "Neon Lounge"
+ * both normalize to "neon lounge". Applied identically to both
+ * sides of every comparison. */
+void bs_name_norm(const char *in, char *out, size_t cap);
+/* v1.02: parse a store date into a yyyymmdd key. Accepts the
+ * list format "Nov 26, 2026" and ISO "2026-11-26". Returns 1 and
+ * sets *yyyymmdd on success, 0 on junk (callers treat 0 as
+ * "unknown date", never as a real day). */
+int bs_date_key(const char *date, int *yyyymmdd);
+/* v1.02: download rate / ETA line for the download screen.
+ * rate is bytes/sec (smoothed by the caller). Below 1 KB/s the
+ * result is empty (no number is better than a jittery one); with
+ * an unknown total or a finished transfer it is the rate alone;
+ * otherwise "3.2 MB/s - ~45 s left" / "~3 min left", rounded up. */
+void bs_eta_text(long long done, long long total, double rate,
+                 char *out, size_t cap);
 
 #endif

@@ -131,11 +131,11 @@ int main(void) {
         CHECK(out[0] != '.');
         bs_sanitize_filename("", out, sizeof(out));
         CHECK_STR(out, "download.pkg");
-        bs_url_search(out, sizeof(out), "a b", 2);
+        bs_url_search(out, sizeof(out), "a b", 2, BS_SORT_NEW);
         CHECK(strstr(out, "q=a%20b&page=2") != NULL);
-        bs_url_category(out, sizeof(out), "apps", 3);
+        bs_url_category(out, sizeof(out), "apps", 3, BS_SORT_NEW);
         CHECK_STR(out, "https://store.brewology.com/ps3/apps/?page=3");
-        bs_url_category(out, sizeof(out), "apps", 1);
+        bs_url_category(out, sizeof(out), "apps", 1, BS_SORT_NEW);
         CHECK_STR(out, "https://store.brewology.com/ps3/apps/");
         bs_url_detail(out, sizeof(out), "sabertemp");
         CHECK_STR(out, "https://store.brewology.com/ps3/sabertemp/");
