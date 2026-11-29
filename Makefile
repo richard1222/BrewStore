@@ -16,7 +16,7 @@ CPPFLAGS += -MMD -MP
 CPPFLAGS += -DBS_PS3 -DNL_NATIVE_DISPLAY
 LDFLAGS += $(LIBPSL1GHT_LIB) -L$(PORTLIBS)/lib -Wl,--gc-sections
 LDLIBS := -lSDL2 -lfreetype -lz -lgcm_sys -lrsx -lsysutil -lio -laudio -lrt -llv2 -lm -lcurl -lmbedtls -lmbedx509 -lmbedcrypto -lnet -lnetctl -lsysmodule
-OBJECTS := $(addprefix $(BUILDDIR)/,main.o store.o net.o sha256.o osk.o log.o runtime.o ui.o display.o sfo.o scan.o vercmp.o match.o queue.o favs.o ports.o pkglist.o fileio.o shots.o)
+OBJECTS := $(addprefix $(BUILDDIR)/,main.o store.o net.o sha256.o osk.o log.o runtime.o ui.o display.o sfo.o scan.o vercmp.o match.o queue.o favs.o ports.o pkglist.o fileio.o shots.o gh.o hist.o)
 .PHONY: all pkg host-test
 all: $(TARGET).self
 pkg: $(TARGET).pkg
@@ -37,4 +37,6 @@ host-test:
 	./build/test_store
 	gcc -std=c99 -Wall -Wextra -Werror -Isrc tests/test_v102.c src/store.c src/vercmp.c src/sfo.c src/scan.c src/match.c src/queue.c src/favs.c src/ports.c src/pkglist.c src/fileio.c -o build/test_v102
 	./build/test_v102
+	gcc -std=c99 -Wall -Wextra -Werror -Isrc tests/test_v103.c src/gh.c src/hist.c src/fileio.c -o build/test_v103
+	./build/test_v103
 -include $(OBJECTS:.o=.d)

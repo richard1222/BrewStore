@@ -100,6 +100,9 @@ int main(void) {
     CHECK(strstr(d->desc, "music player for the PS3") != NULL);
     CHECK(strstr(d->desc, "All versions") == NULL);
     CHECK(strstr(d->desc, "Install on your PS3") == NULL);
+    /* v1.03: the page links the app's GitHub repo - the source
+     * for verified older versions + changelogs. */
+    CHECK_STR(d->gh_repo, "richard1222/PS3-Music-Visualizers");
     free(html);
 
     /* ---- malformed input fails soft ---- */

@@ -7,6 +7,18 @@
  * own published SHA-256 before it is kept - ready for Package
  * Manager.
  *
+ * v1.03 adds: background downloads (a step-driven engine runs
+ * one step per frame while you browse - no download screen locks
+ * the app up any more), older-version downloads and a changelog
+ * view fed by the app's GitHub releases (the store's versions
+ * pages publish no SHA-256, so only GitHub releases with a
+ * published digest are offered - verified exactly like current
+ * downloads), and a search history. The XMB install-queue
+ * handoff was investigated and deliberately NOT shipped: the
+ * only evidence for the /dev_hdd0/vsh/game_pkg entry format is
+ * strings in another app's binary, and BrewStore does not write
+ * into vsh folders on a guess.
+ *
  * v1.02 adds: an Updates page that checks every installed app
  * against the whole store (tiered matching - it never downloads
  * on a guessed match), a persistent download queue plus a
@@ -57,6 +69,8 @@
 #include "pkglist.h"
 #include "fileio.h"
 #include "shots.h"
+#include "gh.h"
+#include "hist.h"
 
 SYS_PROCESS_PARAM(1001, 0x100000);
 
@@ -144,7 +158,7 @@ static uint32_t read_pad_mask(void) {
 
 /* ---------- app state ---------- */
 
-enum { SCR_HOME, SCR_LIST, SCR_DETAIL, SCR_UPDATES, SCR_QUEUE, SCR_PACKAGES };
+enum { SCR_HOME, SCR_LIST, SCR_DETAIL, SCR_UPDATES, SCR_QUEUE, SCR_PACKAGES, SCR_HIST };
 
 typedef struct {
     char label[48];
@@ -195,10 +209,23 @@ static char g_desc_disp[BS_DESC_CAP];
 static int g_line_off[MAX_DESC_LINES];
 static int g_line_len[MAX_DESC_LINES];
 static int g_line_count, g_desc_top;
-static int g_detail_mode;           /* 0 description, 1 screenshots */
+static int g_detail_mode;           /* 0 description, 1 screenshots,
+                                       2 version history & changes */
 static int g_shot_idx;
 static SDL_Surface *g_shot_surf;    /* one live shot surface */
 static int g_shot_state;            /* 0 none, 1 loaded, -1 failed */
+static BsGhRelease *g_gh;           /* heap: GitHub release history
+                                       for the open detail page */
+static int g_gh_count;
+static int g_gh_state;              /* 0 not loaded, 1 ready,
+                                       -1 unavailable, 2 loading */
+static char g_gh_slug[96];
+static int g_gh_sel, g_gh_top, g_gh_confirm = -1;
+static char g_gh_note_disp[BS_GH_NOTES_CAP];
+static int g_gh_note_off[96], g_gh_note_len[96], g_gh_note_count;
+static BsHistEntry *g_hist;         /* heap: recent searches */
+static int g_hist_count;
+static int g_hist_sel;
 
 static char g_msg[512];             /* status/result banner, "" none */
 static int g_net_state;             /* 0 untried, 1 ready, -1 failed */
@@ -461,6 +488,9 @@ static void draw_header(const char *crumb);
 static void draw_footer_hints(const char *hints);
 static void draw_loading(const char *what);
 static int build_index_interactive(void);
+static void draw_detail_versions(void);
+static void draw_hist(void);
+static void hist_save_now(void);
 
 /* Fetch a store page into g_html. Returns the HTTP status, or -1
  * on transport failure. Draws a loading frame first. */
@@ -835,7 +865,25 @@ static int open_detail(const char *slug) {
     return 0;
 }
 
-/* ---------- download ---------- */
+/* ---------- downloads: background engine (v1.03) ----------
+ * v1.02's downloads were modal: the app sat on a progress screen
+ * while the engine ran. v1.03 runs the step-driven session
+ * engine (net.c) once per frame from the main loop instead, so a
+ * download keeps going while Rich browses lists, reads details
+ * or checks his packages. It is deliberately NOT an OS thread:
+ * every step runs on the main thread, the progress snapshot is
+ * written only inside a step, and no other code touches the
+ * session - there is no shared state to guard. (Blocking calls
+ * like a page fetch pause the transfer for their duration; it
+ * resumes by itself on the next frame.)
+ *
+ * One transfer runs at a time. A direct download (X on a detail
+ * page or the Updates page) and the queue both go through
+ * bg_start; the queue batch advances itself as items finish.
+ * Circle on the queue screen no longer cancels anything - the
+ * batch keeps running in the background; cancelling lives on
+ * the queue screen (X on the working item) and keeps the .part,
+ * exactly like the modal cancel did. */
 
 typedef struct {
     const BsDetail *det;
@@ -848,70 +896,12 @@ typedef struct {
     double speed;           /* EMA bytes/sec */
     double shown_rate;      /* display rate (EMA, floored by the
                                whole-transfer average for 2 s) */
-    int cancel;
 } DlUi;
 
-static void draw_download(const DlUi *d) {
-    static const char *const spin[4] = { "|", "/", "-", "\\" };
-    SDL_Surface *s = g_screen;
-    char line[320], disp[256], eta[96];
-    Uint32 now = SDL_GetTicks();
-    unsigned elapsed = (now - d->start_ms) / 1000;
-    int pct = 0;
-    draw_header("Downloading");
-    ui_rect(s, 190, 190, 900, 300, COL_PANEL);
-    ui_rect(s, 190, 190, 900, 2, COL_LINE);
-    ui_rect(s, 190, 488, 900, 2, COL_LINE);
-    bs_to_display(d->det->name, disp, sizeof(disp));
-    if (strlen(disp) > 44) { disp[44] = '.'; disp[45] = '.'; disp[46] = '.'; disp[47] = 0; }
-    snprintf(line, sizeof(line), "%s v%s", disp, d->det->version);
-    ui_text(s, 230, 212, 26, COL_INK, line);
-    if (d->ctx)
-        ui_text(s, 230, 246, 18, COL_LINK, d->ctx);
-    ui_text(s, 230, 252 + (d->ctx ? 24 : 0), 18, COL_MUTE,
-            d->det->filename[0] ? d->det->filename : "package.pkg");
-    ui_text(s, 230, 276 + (d->ctx ? 24 : 0), 18, COL_FAINT,
-            "Saving to /dev_hdd0/packages");
-    /* Big progress bar. With a known total it fills by percent;
-     * without one, a block sweeps back and forth so the screen
-     * visibly works from the first frame. */
-    if (d->total > 0) pct = (int)(d->done * 100 / d->total);
-    ui_rect(s, 230, 304 + (d->ctx ? 24 : 0), 820, 38, COL_HEAD);
-    if (d->total > 0) {
-        if (pct > 0) ui_rect(s, 230, 304 + (d->ctx ? 24 : 0), 820 * pct / 100, 38, COL_LINK);
-    } else {
-        int off = (int)((now / 8) % 640);
-        if (off > 320) off = 640 - off;
-        ui_rect(s, 230 + off, 304 + (d->ctx ? 24 : 0), 180, 38, COL_LINK);
-    }
-    bs_eta_text(d->done, d->total, d->shown_rate, eta, sizeof(eta));
-    if (d->total > 0) {
-        snprintf(line, sizeof(line), "%d%%", pct);
-        ui_text(s, 230, 354 + (d->ctx ? 24 : 0), 42, COL_LINK, line);
-        snprintf(line, sizeof(line), "%.1f / %.1f MB%s%s",
-                 d->done / 1048576.0, d->total / 1048576.0,
-                 eta[0] ? " - " : "", eta);
-        ui_text(s, 420, 368 + (d->ctx ? 24 : 0), 18, COL_INK, line);
-    } else {
-        snprintf(line, sizeof(line), "%.1f MB downloaded%s%s",
-                 d->done / 1048576.0, eta[0] ? " - " : "", eta);
-        ui_text(s, 230, 362 + (d->ctx ? 24 : 0), 18, COL_INK, line);
-    }
-    /* Spinner + elapsed: the screen must visibly change on every
-     * repaint, even before the first byte arrives, so a working
-     * download never looks like a frozen detail page again. */
-    snprintf(line, sizeof(line), "%s %s - elapsed %u:%02u",
-             spin[(now / 250) % 4],
-             d->done > 0 ? "Downloading" : "Starting download",
-             elapsed / 60, elapsed % 60);
-    ui_text(s, 230, 412 + (d->ctx ? 24 : 0), 18, COL_INK, line);
-    draw_toast();
-    ui_text(s, 230, 448 + (d->ctx ? 24 : 0), 18, COL_MUTE,
-            "The PKG is SHA-256 verified against the store's hash before it is kept.");
-    draw_footer_hints("Circle: cancel - the partial file stays as .part and resumes next time");
-}
-
-static int dl_progress(void *ctx, long long done, long long total) {
+/* Progress snapshot writer: the v1.02 dl_progress math, minus
+ * the drawing and pad polling (input belongs to the frame loop
+ * now). Runs only inside bs_dl_step, on the main thread. */
+static int bg_progress(void *ctx, long long done, long long total) {
     DlUi *d = (DlUi *)ctx;
     Uint32 now = SDL_GetTicks();
     d->done = done;
@@ -946,12 +936,8 @@ static int dl_progress(void *ctx, long long done, long long total) {
         }
         d->last_ms = now;
         d->last_done = done;
-        draw_download(d);
-        display_present();
     }
-    if (read_pad_mask() & B_CIRCLE) d->cancel = 1;
-    if (runtime_exit_requested()) d->cancel = 1;
-    return d->cancel;
+    return 0;   /* cancellation goes through bs_dl_cancel */
 }
 
 /* Build the on-disk names for a download: sanitized filename
@@ -1006,64 +992,161 @@ static void port_note_for(const char *slug, char *out, size_t cap) {
 
 #define DL_HASH_FAIL (-100)     /* downloaded fine, hash disagreed */
 
-/* Download one app end to end: the v1.01 do_download body with
- * the detail passed in instead of read from globals, so the
- * detail screen, the Updates page and the queue all share it.
- * Returns 0 (ok, hash verified when the store publishes one),
- * 1 (cancelled, .part kept), or a negative engine code. Toasts
- * fire on every terminal path. */
-static int download_one(const BsDetail *det, const char *slug,
-                        const char *queue_ctx) {
-    char fname[224], part[1024], finalp[1024], sha[65], dispname[128];
-    DlUi d;
-    int rc, retried = 0;
+typedef struct {
+    int active;
+    int batch;              /* advancing through the queue */
+    int queue_idx;          /* queue item in flight, or -1 */
+    int http_retried;       /* stale-URL refresh already tried */
+    int batch_k, batch_n;   /* position inside a batch run */
+    int batch_ok, batch_failed;
+    BsDlSession *sess;
+    BsDetail *det;          /* heap copy: the screens reuse
+                               g_detail/g_scratch while this runs */
+    char slug[96];
+    char fname[224], part[1024], finalp[1024];
+    char ctxbuf[96];
+    DlUi ui;
+} BgDl;
+static BgDl g_bg;
+
+static void queue_save_now(void);
+static void bg_terminal(int rc, const char *sha);
+static int bg_start_next_queue(void);
+
+/* Start a background download. queue_idx >= 0 ties it to that
+ * queue item (marked ACTIVE and saved); batch != 0 means the
+ * queue batch advances when this item lands. Returns 0 when the
+ * transfer started (or was handed to the terminal path), -1 when
+ * another download is already running. */
+static int bg_start_internal(const BsDetail *det, const char *slug,
+                             int queue_idx, int batch, int retried) {
+    char dispname[128];
+    int rc;
+    if (g_bg.active) {
+        bs_to_display(g_bg.det->name, dispname, sizeof(dispname));
+        set_msg("Already downloading %s in the background - Triangle queues more; the queue screen can cancel it.",
+                dispname);
+        return -1;
+    }
     bs_to_display(det->name, dispname, sizeof(dispname));
-    boot_cp("download: press registered for %s", det->name);
+    boot_cp("download: start registered for %s", det->name);
     if (!det->dl_url[0]) {
         set_msg("This app's page has no downloadable PKG.");
         return BS_DL_ERR_HTTP;
     }
     if (ensure_net() != 0) return BS_DL_ERR_TRANSPORT;
-    if (make_pkg_paths(det, fname, sizeof(fname), part, sizeof(part),
-                       finalp, sizeof(finalp)) != 0) {
+    if (make_pkg_paths(det, g_bg.fname, sizeof(g_bg.fname),
+                       g_bg.part, sizeof(g_bg.part),
+                       g_bg.finalp, sizeof(g_bg.finalp)) != 0) {
         set_msg("Download path too long.");
         return BS_DL_ERR_IO;
     }
-    boot_cp("download: filename ok %s", fname);
-    boot_cp("download: paths ok part=%s", part);
+    boot_cp("download: filename ok %s", g_bg.fname);
+    boot_cp("download: paths ok part=%s", g_bg.part);
     mkdir(BS_PACKAGES_DIR, 0777); /* normally exists; harmless if so */
     boot_cp("download: mkdir ok");
-    memset(&d, 0, sizeof(d));
-    d.det = det;
-    d.ctx = queue_ctx;
-    d.start_ms = d.last_ms = SDL_GetTicks();
+    *g_bg.det = *det;
+    snprintf(g_bg.slug, sizeof(g_bg.slug), "%s", slug ? slug : "");
+    g_bg.queue_idx = queue_idx;
+    g_bg.batch = batch;
+    g_bg.http_retried = retried;
+    memset(&g_bg.ui, 0, sizeof(g_bg.ui));
+    g_bg.ui.det = g_bg.det;
+    if (queue_idx >= 0 && batch) {
+        g_bg.batch_k++;
+        snprintf(g_bg.ctxbuf, sizeof(g_bg.ctxbuf), "Queue item %d of %d",
+                 g_bg.batch_k, g_bg.batch_n);
+        g_bg.ui.ctx = g_bg.ctxbuf;
+    } else if (queue_idx >= 0) {
+        snprintf(g_bg.ctxbuf, sizeof(g_bg.ctxbuf), "Queue item");
+        g_bg.ui.ctx = g_bg.ctxbuf;
+    } else {
+        g_bg.ui.ctx = NULL;
+    }
+    g_bg.ui.start_ms = g_bg.ui.last_ms = SDL_GetTicks();
+    g_bg.active = 1;
+    if (queue_idx >= 0) {
+        g_queue[queue_idx].state = Q_ACTIVE;
+        queue_save_now();
+    }
     toast_show("Download started", "%s", dispname);
-    draw_download(&d);
-    display_present();
     boot_cp("download: begin %s -> %s (store size label '%s' is "
             "display only; the size check uses the response "
-            "content-length)", det->dl_url, part, det->size_text);
-    for (;;) {
-        rc = bs_net_download(det->dl_url, part, dl_progress, &d, sha);
-        if (rc == BS_DL_ERR_RANGE && !retried) {
-            retried = 1;
-            remove(part);
-            d.done = 0;
-            d.base_set = 0;
-            boot_cp("download: range rejected, retrying fresh");
-            continue;
-        }
-        break;
+            "content-length)", g_bg.det->dl_url, g_bg.part,
+            g_bg.det->size_text);
+    rc = bs_dl_begin(g_bg.det->dl_url, g_bg.part, bg_progress,
+                     &g_bg.ui, &g_bg.sess);
+    if (rc != BS_DL_OK) {
+        g_bg.sess = NULL;
+        bg_terminal(rc, NULL);
     }
+    return 0;
+}
+
+static int bg_start(const BsDetail *det, const char *slug,
+                    int queue_idx, int batch) {
+    return bg_start_internal(det, slug, queue_idx, batch, 0);
+}
+
+/* After an item lands, a batch moves on to the next waiting
+ * item; returns 1 when one was started. */
+static int bg_start_next_queue(void) {
+    int i;
+    for (i = 0; i < g_queue_count; i++) {
+        if (g_queue[i].state == Q_QUEUED
+            || g_queue[i].state == Q_INTERRUPTED) {
+            bg_start(&g_queue[i].det, g_queue[i].slug, i, 1);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void bg_batch_end_msg(void) {
+    set_msg("Queue finished: %d downloaded, %d failed.",
+            g_bg.batch_ok, g_bg.batch_failed);
+}
+
+/* Terminal path for every background download: the v1.02
+ * download_one outcomes (hash check, rename into place, toasts,
+ * queue state, stale-URL refresh, batch advance), run from the
+ * frame loop when the session finishes. */
+static void bg_terminal(int rc, const char *sha) {
+    const BsDetail *det = g_bg.det;
+    int queue_idx = g_bg.queue_idx;
+    int batch = g_bg.batch;
+    char dispname[128], fname[224];
+    bs_to_display(det->name, dispname, sizeof(dispname));
+    snprintf(fname, sizeof(fname), "%s", g_bg.fname);
+    g_bg.active = 0;
+    g_bg.sess = NULL;
     boot_cp("download: engine returned rc=%d", rc);
     if (rc == BS_DL_CANCELLED) {
-        boot_cp("download: cancelled at %lld bytes", d.done);
+        boot_cp("download: cancelled at %lld bytes", g_bg.ui.done);
+        if (queue_idx >= 0) {
+            g_queue[queue_idx].state = Q_QUEUED; /* .part resumes */
+            queue_save_now();
+        }
+        g_bg.batch = 0;
         set_msg("Download cancelled. The partial file stays as .part and will resume next time.");
-        return 1;
+        return;
+    }
+    if (rc == BS_DL_ERR_HTTP && queue_idx >= 0 && !g_bg.http_retried) {
+        /* A queued /dl/ link can go stale: refresh the detail by
+         * slug once and retry with the fresh URL + hash. */
+        boot_cp("queue: HTTP fail for %s, refreshing detail", g_bg.slug);
+        if (fetch_detail_for(g_bg.slug) == 0) {
+            g_queue[queue_idx].det = *g_scratch;
+            queue_save_now();
+            bg_start_internal(&g_queue[queue_idx].det, g_bg.slug,
+                              queue_idx, batch, 1);
+            return;
+        }
     }
     if (rc != BS_DL_OK) {
         boot_cp("download: failed rc=%d", rc);
-        if (rc == BS_DL_ERR_SIZE || rc == BS_DL_ERR_RANGE) remove(part);
+        if (rc == BS_DL_ERR_SIZE || rc == BS_DL_ERR_RANGE)
+            remove(g_bg.part);
         set_msg("Download failed (%s).",
                 rc == BS_DL_ERR_HTTP ? "HTTP error" :
                 rc == BS_DL_ERR_SIZE ? "size mismatch - partial deleted" :
@@ -1074,24 +1157,51 @@ static int download_one(const BsDetail *det, const char *slug,
                    rc == BS_DL_ERR_SIZE ? "size mismatch" :
                    rc == BS_DL_ERR_IO ? "write error" :
                    "network error");
-        return rc;
+        if (queue_idx >= 0) {
+            g_queue[queue_idx].state = Q_FAILED;
+            g_queue[queue_idx].last_rc = rc;
+            queue_save_now();
+        }
+        if (batch) {
+            g_bg.batch_failed++;
+            if (!bg_start_next_queue()) { g_bg.batch = 0; bg_batch_end_msg(); }
+        }
+        return;
     }
-    if (det->sha256[0] && strcasecmp(sha, det->sha256) != 0) {
-        remove(part);
+    if (det->sha256[0] && sha && strcasecmp(sha, det->sha256) != 0) {
+        remove(g_bg.part);
         boot_cp("download: HASH MISMATCH expected %s got %s",
                 det->sha256, sha);
         set_msg("Hash mismatch - the download was deleted for safety.");
         toast_show("Download failed", "%s - hash mismatch, deleted",
                    dispname);
-        return DL_HASH_FAIL;
+        if (queue_idx >= 0) {
+            g_queue[queue_idx].state = Q_FAILED;
+            g_queue[queue_idx].last_rc = DL_HASH_FAIL;
+            queue_save_now();
+        }
+        if (batch) {
+            g_bg.batch_failed++;
+            if (!bg_start_next_queue()) { g_bg.batch = 0; bg_batch_end_msg(); }
+        }
+        return;
     }
-    remove(finalp);
-    if (rename(part, finalp) != 0) {
-        boot_cp("download: rename to %s failed", finalp);
+    remove(g_bg.finalp);
+    if (rename(g_bg.part, g_bg.finalp) != 0) {
+        boot_cp("download: rename to %s failed", g_bg.finalp);
         set_msg("Downloaded and verified, but moving it into place failed.");
-        return BS_DL_ERR_IO;
+        if (queue_idx >= 0) {
+            g_queue[queue_idx].state = Q_FAILED;
+            g_queue[queue_idx].last_rc = BS_DL_ERR_IO;
+            queue_save_now();
+        }
+        if (batch) {
+            g_bg.batch_failed++;
+            if (!bg_start_next_queue()) { g_bg.batch = 0; bg_batch_end_msg(); }
+        }
+        return;
     }
-    boot_cp("download: OK %s (sha verified: %s)", finalp,
+    boot_cp("download: OK %s (sha verified: %s)", g_bg.finalp,
             det->sha256[0] ? "yes" : "no hash published");
     if (det->sha256[0])
         toast_show("Download complete", "%s - SHA-256 verified", dispname);
@@ -1099,17 +1209,87 @@ static int download_one(const BsDetail *det, const char *slug,
         toast_show("Download complete", "%s", dispname);
     {
         char note[384];
-        port_note_for(slug, note, sizeof(note));
+        port_note_for(g_bg.slug, note, sizeof(note));
         if (note[0])
             set_msg("Saved %s to /dev_hdd0/packages. %s", fname, note);
         else
             set_msg("Saved %s to /dev_hdd0/packages - install it from Package Manager.", fname);
     }
-    return 0;
+    if (queue_idx >= 0) {
+        g_queue[queue_idx].state = Q_DONE;
+        g_queue[queue_idx].last_rc = 0;
+        queue_save_now();
+    }
+    dl_done_add(g_bg.slug);
+    if (batch) {
+        g_bg.batch_ok++;
+        if (!bg_start_next_queue()) { g_bg.batch = 0; bg_batch_end_msg(); }
+    }
+}
+
+/* One frame of background work, called from the main loop (and
+ * the OSK branch) before input handling. */
+static void bg_step_frame(void) {
+    char sha[65];
+    int rc;
+    if (!g_bg.active || !g_bg.sess) return;
+    if (bs_dl_step(g_bg.sess, 25) != 0) return;
+    rc = bs_dl_result(g_bg.sess, sha);
+    bs_dl_free(g_bg.sess);
+    g_bg.sess = NULL;
+    bg_terminal(rc, sha);
+}
+
+/* Cancel the in-flight download (queue screen X on the working
+ * item). The terminal path runs immediately, so the queue state
+ * on screen is already final when this returns. */
+static void bg_cancel_current(void) {
+    if (!g_bg.active || !g_bg.sess) return;
+    bs_dl_cancel(g_bg.sess);
+    bg_step_frame();
+}
+
+/* Start the whole queue as a background batch. */
+static void bg_start_batch(void) {
+    int i, total = 0;
+    if (g_bg.active) {
+        set_msg("A download is already running in the background.");
+        return;
+    }
+    for (i = 0; i < g_queue_count; i++)
+        if (g_queue[i].state == Q_QUEUED
+            || g_queue[i].state == Q_INTERRUPTED)
+            total++;
+    if (total == 0) {
+        set_msg("Nothing waiting in the queue.");
+        return;
+    }
+    g_bg.batch_n = total;
+    g_bg.batch_k = 0;
+    g_bg.batch_ok = 0;
+    g_bg.batch_failed = 0;
+    if (bg_start_next_queue())
+        set_msg("Downloading the queue in the background - keep browsing.");
+}
+
+/* App exit with a download in flight: cancel it; a queued item
+ * goes back to QUEUED (its .part resumes next time). */
+static void bg_shutdown(void) {
+    if (!g_bg.active) return;
+    if (g_bg.sess) {
+        bs_dl_cancel(g_bg.sess);
+        bs_dl_free(g_bg.sess);
+        g_bg.sess = NULL;
+    }
+    if (g_bg.queue_idx >= 0)
+        g_queue[g_bg.queue_idx].state = Q_QUEUED;
+    g_bg.active = 0;
+    g_bg.batch = 0;
+    boot_cp("download: exit mid-download - .part kept for resume");
 }
 
 static void do_download(void) {
-    download_one(g_detail, g_detail_slug, NULL);
+    bg_start(g_detail, g_detail_slug, -1, 0);
 }
 
 /* ---------- queue ---------- */
@@ -1117,72 +1297,6 @@ static void do_download(void) {
 static void queue_save_now(void) {
     if (bs_queue_save(BS_QUEUE_PATH, g_queue, g_queue_count) != 0)
         boot_cp("queue: save failed");
-}
-
-/* Run one queue item. ctx numbering is k of n for the batch. */
-static int queue_run_one(int idx, int k, int n) {
-    BsQueueItem *it = &g_queue[idx];
-    char ctx[96];
-    int rc;
-    snprintf(ctx, sizeof(ctx), "Queue item %d of %d", k, n);
-    it->state = Q_ACTIVE;
-    queue_save_now();
-    rc = download_one(&it->det, it->slug, ctx);
-    if (rc == BS_DL_ERR_HTTP) {
-        /* A queued /dl/ link can go stale: refresh the detail by
-         * slug once and retry with the fresh URL + hash. */
-        boot_cp("queue: HTTP fail for %s, refreshing detail", it->slug);
-        if (fetch_detail_for(it->slug) == 0) {
-            it->det = *g_scratch;
-            queue_save_now();
-            rc = download_one(&it->det, it->slug, ctx);
-        }
-    }
-    if (rc == 0) {
-        it->state = Q_DONE;
-        it->last_rc = 0;
-        dl_done_add(it->slug);
-    } else if (rc == 1) {
-        it->state = Q_QUEUED;   /* cancel keeps the .part; the
-                                   batch pauses (plan 3.4) */
-    } else {
-        it->state = Q_FAILED;
-        it->last_rc = rc;
-    }
-    queue_save_now();
-    return rc;
-}
-
-static void queue_run(int single_idx) {
-    int i, total = 0, k = 0, ok = 0, failed = 0;
-    if (single_idx >= 0) {
-        int rc = queue_run_one(single_idx, 1, 1);
-        if (rc == 0) set_msg("Downloaded %s.", g_queue[single_idx].det.name);
-        else if (rc == 1) set_msg("Download cancelled - the partial file resumes later.");
-        else set_msg("Download of %s failed.", g_queue[single_idx].det.name);
-        return;
-    }
-    for (i = 0; i < g_queue_count; i++)
-        if (g_queue[i].state == Q_QUEUED || g_queue[i].state == Q_INTERRUPTED)
-            total++;
-    if (total == 0) {
-        set_msg("Nothing waiting in the queue.");
-        return;
-    }
-    for (i = 0; i < g_queue_count; i++) {
-        int rc;
-        if (g_queue[i].state != Q_QUEUED && g_queue[i].state != Q_INTERRUPTED)
-            continue;
-        k++;
-        rc = queue_run_one(i, k, total);
-        if (rc == 0) ok++;
-        else if (rc == 1) {
-            set_msg("Queue paused - %d of %d downloaded. The partial file stays and resumes later.",
-                    ok, total);
-            return;
-        } else failed++;
-    }
-    set_msg("Queue finished: %d downloaded, %d failed.", ok, failed);
 }
 
 /* Add the open detail (or a fetched one) to the queue, with the
@@ -1466,7 +1580,7 @@ static void draw_detail_desc(void) {
     }
     if (g_line_count == 0)
         ui_text(g_screen, 64, desc_y, 18, COL_MUTE, "(no description on the store page)");
-    draw_footer_hints("X: download - Triangle: add to queue - Square: favorite - SELECT: screenshots - START: more by this author - Up/Down: scroll");
+    draw_footer_hints("X: download (background) - Triangle: queue - Square: favorite - SELECT: screenshots, again: versions - START: more by this author");
 }
 
 static void draw_detail_shots(void) {
@@ -1504,6 +1618,7 @@ static void draw_detail_shots(void) {
 static void draw_detail(void) {
     draw_header(g_detail->name[0] ? g_detail->name : "App");
     if (g_detail_mode == 1) draw_detail_shots();
+    else if (g_detail_mode == 2) draw_detail_versions();
     else draw_detail_desc();
 }
 
@@ -1634,7 +1749,9 @@ static void draw_queue(void) {
     draw_header("Download queue");
     ui_text(g_screen, 64, 76, 22, COL_INK, "Download queue");
     ui_text(g_screen, 64, 104, 18, COL_MUTE,
-            "Downloads run one at a time, in order, when you press START.");
+            g_bg.active
+              ? "Downloading in the background - you can leave this screen and keep browsing."
+              : "Press START and the queue downloads in the background, one at a time, in order.");
     if (g_queue_count == 0) {
         ui_text(g_screen, 64, 170, 20, COL_MUTE, "The queue is empty.");
         ui_text(g_screen, 64, 200, 18, COL_FAINT,
@@ -1668,13 +1785,19 @@ static void draw_queue(void) {
             if (strlen(disp) > 52) { disp[52] = '.'; disp[53] = '.'; disp[54] = '.'; disp[55] = 0; }
             ui_text(g_screen, 66, y, 22, idx == sel ? COL_HOT : COL_LINK, disp);
             ui_text(g_screen, 980, y + 2, 18, scol, state);
-            snprintf(line, sizeof(line), "v%s  -  %s", it->det.version,
-                     it->det.filename[0] ? it->det.filename : "package.pkg");
+            if (g_bg.active && g_bg.queue_idx == idx && g_bg.ui.total > 0)
+                snprintf(line, sizeof(line), "v%s  -  %s  -  %d%%",
+                         it->det.version,
+                         it->det.filename[0] ? it->det.filename : "package.pkg",
+                         (int)(g_bg.ui.done * 100 / g_bg.ui.total));
+            else
+                snprintf(line, sizeof(line), "v%s  -  %s", it->det.version,
+                         it->det.filename[0] ? it->det.filename : "package.pkg");
             if (strlen(line) > 100) { line[97] = '.'; line[98] = '.'; line[99] = '.'; line[100] = 0; }
             ui_text(g_screen, 66, y + 32, 16, COL_FAINT, line);
         }
     }
-    draw_footer_hints("X: download now - START: download all - Triangle: remove - Square: clear finished - Circle: back");
+    draw_footer_hints("X: download now / cancel the working one - START: download all - Triangle: remove - Square: clear finished - Circle: back");
 }
 
 static void draw_packages(void) {
@@ -1724,6 +1847,44 @@ static void draw_packages(void) {
     draw_footer_hints("X: delete (press twice) - on a partial, X finds its app - Circle: back");
 }
 
+/* Persistent background-download indicator (v1.03): drawn over
+ * every screen while a transfer runs, so Rich always knows what
+ * is coming down and how far along it is. */
+static void draw_bg_status(void) {
+    static const char *const spin[4] = { "|", "/", "-", "\\" };
+    char line[384], disp[128], eta[96];
+    int pct = -1, bw;
+    if (!g_bg.active) return;
+    bs_to_display(g_bg.det->name, disp, sizeof(disp));
+    if (strlen(disp) > 30) { disp[30] = '.'; disp[31] = '.'; disp[32] = '.'; disp[33] = 0; }
+    if (g_bg.ui.total > 0) pct = (int)(g_bg.ui.done * 100 / g_bg.ui.total);
+    ui_rect(g_screen, 0, 598, 1280, 32, COL_WHITE);
+    ui_rect(g_screen, 0, 598, 1280, 2, COL_LINE);
+    ui_rect(g_screen, 0, 628, 1280, 2, COL_LINE);
+    bs_eta_text(g_bg.ui.done, g_bg.ui.total, g_bg.ui.shown_rate,
+                eta, sizeof(eta));
+    if (pct >= 0)
+        snprintf(line, sizeof(line), "%s Downloading %s v%s - %d%%%s%s%s",
+                 spin[(SDL_GetTicks() / 250) % 4], disp,
+                 g_bg.det->version, pct, eta[0] ? " - " : "", eta,
+                 g_bg.ui.ctx ? " - " : "");
+    else
+        snprintf(line, sizeof(line), "%s Downloading %s v%s - %.1f MB%s%s%s",
+                 spin[(SDL_GetTicks() / 250) % 4], disp,
+                 g_bg.det->version, g_bg.ui.done / 1048576.0,
+                 eta[0] ? " - " : "", eta, g_bg.ui.ctx ? " - " : "");
+    if (g_bg.ui.ctx) {
+        size_t u = strlen(line);
+        snprintf(line + u, sizeof(line) - u, "%s", g_bg.ui.ctx);
+    }
+    ui_text(g_screen, 24, 605, 18, COL_LINK, line);
+    if (pct >= 0) {
+        bw = 240 * pct / 100;
+        ui_rect(g_screen, 1010, 608, 240, 12, COL_HEAD);
+        if (bw > 0) ui_rect(g_screen, 1010, 608, bw, 12, COL_LINK);
+    }
+}
+
 static void draw_current(void) {
     switch (g_scr) {
     case SCR_LIST: draw_list(); break;
@@ -1731,8 +1892,10 @@ static void draw_current(void) {
     case SCR_UPDATES: draw_updates(); break;
     case SCR_QUEUE: draw_queue(); break;
     case SCR_PACKAGES: draw_packages(); break;
+    case SCR_HIST: draw_hist(); break;
     default: draw_home(); break;
     }
+    draw_bg_status();
     draw_toast();
 }
 
@@ -1753,6 +1916,181 @@ static void shot_kick(void) {
     g_shot_state = g_shot_surf ? 1 : -1;
     boot_cp("shots: %s #%d state %d", g_detail_slug, g_shot_idx,
             g_shot_state);
+}
+
+/* ---------- version history & changes (v1.03) ----------
+ * SELECT on the detail page cycles description -> screenshots ->
+ * versions -> description. The store's own /versions/ pages
+ * publish no SHA-256 (re-verified live 2026-11-29), so history
+ * comes from the app's GitHub repo (linked on its store page):
+ * GitHub publishes a sha256 digest for every release asset, so
+ * an older version downloads - and verifies - exactly like the
+ * current one. Apps with no repo, or no verifiable .pkg asset,
+ * honestly say so. */
+
+#define GH_ROWS_VISIBLE 5
+#define GH_WRAP 108
+
+static void wrap_gh_notes(void) {
+    const BsGhRelease *rel;
+    int len, i = 0, lines = 0;
+    g_gh_note_count = 0;
+    if (g_gh_state != 1 || g_gh_sel < 0 || g_gh_sel >= g_gh_count)
+        return;
+    rel = &g_gh[g_gh_sel];
+    bs_to_display(rel->notes, g_gh_note_disp, sizeof(g_gh_note_disp));
+    len = (int)strlen(g_gh_note_disp);
+    while (i < len && lines < 96) {
+        int j, end = -1, last_space = -1;
+        if (g_gh_note_disp[i] == '\n') { i++; continue; }
+        for (j = i; j < len && j - i < GH_WRAP; j++) {
+            if (g_gh_note_disp[j] == '\n') { end = j; break; }
+            if (g_gh_note_disp[j] == ' ') last_space = j;
+        }
+        if (end < 0)
+            end = (j >= len) ? len : (last_space > i ? last_space : j);
+        g_gh_note_off[lines] = i;
+        g_gh_note_len[lines] = end - i;
+        lines++;
+        i = end;
+        if (i < len && (g_gh_note_disp[i] == ' '
+                        || g_gh_note_disp[i] == '\n')) i++;
+    }
+    g_gh_note_count = lines;
+}
+
+/* Fetch (once per app) the GitHub release history for the open
+ * detail page. Draws a loading frame first, like shot_kick. */
+static void versions_kick(void) {
+    char url[512];
+    long code = 0;
+    int rc;
+    if (g_gh_state == 1 && strcmp(g_gh_slug, g_detail_slug) == 0) {
+        wrap_gh_notes();
+        return;
+    }
+    g_gh_state = 2;
+    g_gh_count = 0;
+    g_gh_sel = 0;
+    g_gh_top = 0;
+    g_gh_confirm = -1;
+    draw_current();
+    display_present();
+    if (!g_detail->gh_repo[0]) {
+        g_gh_state = -1;
+        boot_cp("versions: %s links no github repo", g_detail_slug);
+        return;
+    }
+    if (ensure_net() != 0) { g_gh_state = -1; return; }
+    if (bs_gh_url(url, sizeof(url), g_detail->gh_repo) != 0) {
+        g_gh_state = -1;
+        return;
+    }
+    boot_cp("versions: fetch %s", url);
+    rc = bs_net_fetch(url, g_html, HTML_CAP, &code);
+    if (rc != 0 || code != 200) {
+        g_gh_state = -1;
+        set_msg("Couldn't load the version history from GitHub (HTTP %ld).",
+                code);
+        boot_cp("versions: fetch failed rc=%d code=%ld", rc, code);
+        return;
+    }
+    g_gh_count = bs_gh_parse_releases(g_html, g_gh, BS_GH_MAX);
+    snprintf(g_gh_slug, sizeof(g_gh_slug), "%s", g_detail_slug);
+    g_gh_state = g_gh_count > 0 ? 1 : -1;
+    boot_cp("versions: %s -> %d verifiable releases",
+            g_detail->gh_repo, g_gh_count);
+    wrap_gh_notes();
+}
+
+static int gh_is_current(const BsGhRelease *rel) {
+    return rel->version[0] && g_detail->version[0]
+        && bs_ver_cmp_str(rel->version, g_detail->version) == 0;
+}
+
+static void draw_detail_versions(void) {
+    char line[512], disp[256];
+    int i;
+    ui_text(g_screen, 64, 76, 24, COL_INK, "Version history & changes");
+    if (g_gh_state == 2) {
+        ui_text(g_screen, 64, 130, 20, COL_MUTE,
+                "Loading the release history from GitHub...");
+        draw_footer_hints("SELECT: description - Circle: back");
+        return;
+    }
+    if (g_gh_state != 1) {
+        if (g_detail->gh_repo[0]) {
+            snprintf(line, sizeof(line),
+                     "No older releases with a verified PKG on GitHub (%s).",
+                     g_detail->gh_repo);
+            ui_text(g_screen, 64, 130, 20, COL_MUTE, line);
+        } else {
+            ui_text(g_screen, 64, 130, 20, COL_MUTE,
+                    "This app's store page doesn't link a GitHub repo,");
+            ui_text(g_screen, 64, 156, 20, COL_MUTE,
+                    "so no verified older versions are available for it.");
+        }
+        ui_text(g_screen, 64, 196, 18, COL_FAINT,
+                "The store's own versions page publishes no SHA-256 hashes,");
+        ui_text(g_screen, 64, 220, 18, COL_FAINT,
+                "and BrewStore never downloads a file it cannot verify.");
+        draw_footer_hints("SELECT: description - Circle: back");
+        return;
+    }
+    snprintf(line, sizeof(line), "From GitHub: %s - newest first",
+             g_detail->gh_repo);
+    bs_to_display(line, disp, sizeof(disp));
+    ui_text(g_screen, 64, 108, 18, COL_MUTE, disp);
+    for (i = 0; i < GH_ROWS_VISIBLE; i++) {
+        int idx = g_gh_top + i;
+        int y = 140 + i * 46;
+        const BsGhRelease *rel;
+        char sz[32];
+        if (idx >= g_gh_count) break;
+        rel = &g_gh[idx];
+        if (idx == g_gh_sel) {
+            ui_rect(g_screen, 48, y - 4, 1184, 42, COL_WHITE);
+            ui_rect(g_screen, 48, y - 4, 4, 42, COL_HOT);
+        }
+        if (rel->size > 0) bs_format_size(rel->size, sz, sizeof(sz));
+        else snprintf(sz, sizeof(sz), "?");
+        if (g_gh_confirm == idx) {
+            snprintf(line, sizeof(line),
+                     "Press X again to download %s (older build)",
+                     rel->tag);
+            ui_text(g_screen, 66, y, 20, COL_HOT, line);
+        } else {
+            snprintf(line, sizeof(line), "%s   %s   %s   %s%s",
+                     rel->tag, rel->date[0] ? rel->date : "",
+                     rel->asset_name, sz,
+                     gh_is_current(rel) ? "   [CURRENT]" : "");
+            if (strlen(line) > 104) { line[101] = '.'; line[102] = '.'; line[103] = '.'; line[104] = 0; }
+            ui_text(g_screen, 66, y, 20,
+                    idx == g_gh_sel ? COL_HOT : COL_LINK, line);
+        }
+    }
+    /* the selected release's changelog text */
+    {
+        const BsGhRelease *rel = &g_gh[g_gh_sel];
+        int ny = 140 + GH_ROWS_VISIBLE * 46 + 12, j;
+        snprintf(line, sizeof(line), "Changes in %s:", rel->tag);
+        ui_text(g_screen, 64, ny, 18, COL_INK, line);
+        if (g_gh_note_count == 0) {
+            ui_text(g_screen, 64, ny + 26, 18, COL_FAINT,
+                    "(no notes on that release)");
+        }
+        for (j = 0; j < g_gh_note_count && j < 6; j++) {
+            char seg[GH_WRAP + 8];
+            int n = g_gh_note_len[j];
+            if (n > GH_WRAP) n = GH_WRAP;
+            memcpy(seg, g_gh_note_disp + g_gh_note_off[j], (size_t)n);
+            seg[n] = 0;
+            ui_text(g_screen, 64, ny + 26 + j * 22, 18, COL_INK, seg);
+        }
+        if (g_gh_note_count > 6)
+            ui_text(g_screen, 64, ny + 26 + 6 * 22, 18, COL_FAINT, "...");
+    }
+    draw_footer_hints("X: download this older version - Up/Down: pick - SELECT: description - Circle: back");
 }
 
 /* ---------- input ---------- */
@@ -1806,6 +2144,8 @@ static void poll_search(void) {
     g_pad_prev = read_pad_mask(); /* no phantom edges from OSK-time presses */
     if (r == 1) {
         boot_cp("search: query '%s'", g_osk_buf);
+        g_hist_count = bs_hist_add(g_hist, g_hist_count, g_osk_buf);
+        hist_save_now();
         open_search(g_osk_buf);
     } else {
         boot_cp("search: OSK closed rc=%d (%s)", r, bs_osk_last_error());
@@ -1821,6 +2161,80 @@ static void draw_search_bg(void) {
     ui_text(g_screen, 372, 306, 26, COL_INK, "Search the store");
     ui_text(g_screen, 372, 348, 18, COL_MUTE, "Type a name, author or keyword...");
     draw_footer_hints("On-screen keyboard is open");
+}
+
+/* ---------- search history screen (v1.03) ---------- */
+
+static void hist_save_now(void) {
+    if (bs_hist_save(BS_HIST_PATH, g_hist, g_hist_count) != 0)
+        boot_cp("hist: save failed");
+}
+
+static void open_hist(void) {
+    g_hist_sel = 0;
+    g_msg[0] = 0;
+    g_scr = SCR_HIST;
+}
+
+static void draw_hist(void) {
+    int i;
+    char line[320], disp[256];
+    draw_header("Search");
+    ui_text(g_screen, 64, 84, 30, COL_INK, "Search the store");
+    ui_text(g_screen, 64, 124, 18, COL_MUTE,
+            "Recent searches are kept on the console - pick one to run it again.");
+    /* row 0 is always "New search..." */
+    if (g_hist_sel == 0) {
+        ui_rect(g_screen, 48, 158, 1184, 46, COL_WHITE);
+        ui_rect(g_screen, 48, 158, 4, 46, COL_HOT);
+    }
+    ui_text(g_screen, 72, 164, 24, g_hist_sel == 0 ? COL_HOT : COL_LINK,
+            "New search...");
+    for (i = 0; i < g_hist_count && i < 8; i++) {
+        int y = 216 + i * 52;
+        int sel = (g_hist_sel == i + 1);
+        if (sel) {
+            ui_rect(g_screen, 48, y - 6, 1184, 46, COL_WHITE);
+            ui_rect(g_screen, 48, y - 6, 4, 46, COL_HOT);
+        }
+        bs_to_display(g_hist[i].q, disp, sizeof(disp));
+        if (strlen(disp) > 60) { disp[60] = '.'; disp[61] = '.'; disp[62] = '.'; disp[63] = 0; }
+        snprintf(line, sizeof(line), "%s", disp);
+        ui_text(g_screen, 72, y, 24, sel ? COL_HOT : COL_LINK, line);
+    }
+    if (g_hist_count == 0)
+        ui_text(g_screen, 72, 226, 20, COL_MUTE, "No recent searches yet.");
+    draw_footer_hints("X: search - Square: remove entry - Triangle: clear history - Circle: back");
+}
+
+static void handle_hist(uint32_t pressed) {
+    int rows = g_hist_count + 1;
+    if (pressed & B_UP) { if (g_hist_sel > 0) g_hist_sel--; }
+    if (pressed & B_DOWN) { if (g_hist_sel < rows - 1) g_hist_sel++; }
+    if (pressed & B_TRI) {
+        if (g_hist_count > 0) {
+            g_hist_count = 0;
+            hist_save_now();
+            g_hist_sel = 0;
+            set_msg("Search history cleared.");
+        } else {
+            set_msg("Search history is already empty.");
+        }
+        return;
+    }
+    if ((pressed & B_SQUARE) && g_hist_sel > 0) {
+        bs_hist_remove(g_hist, &g_hist_count, g_hist_sel - 1);
+        hist_save_now();
+        if (g_hist_sel > g_hist_count) g_hist_sel = g_hist_count;
+        set_msg("Removed from search history.");
+        return;
+    }
+    if (pressed & B_CROSS) {
+        if (g_hist_sel == 0) open_search_osk();
+        else open_search(g_hist[g_hist_sel - 1].q);
+        return;
+    }
+    if (pressed & B_CIRCLE) g_scr = SCR_HOME;
 }
 
 static void fav_toggle(const char *slug, const char *name,
@@ -1875,7 +2289,7 @@ static void handle_home(uint32_t pressed) {
         open_list(0, it->slug, it->label);
         break;
     case 2:
-        open_search_osk();
+        open_hist();
         break;
     case 3:
         open_author("Richard (Saber)");
@@ -1990,7 +2404,12 @@ static int desc_visible_lines(void) {
 
 static void handle_detail(uint32_t pressed) {
     if (g_detail_mode == 1) {
-        if (pressed & (B_SELECT | B_CIRCLE)) { g_detail_mode = 0; return; }
+        if (pressed & B_SELECT) {
+            g_detail_mode = 2;
+            versions_kick();
+            return;
+        }
+        if (pressed & B_CIRCLE) { g_detail_mode = 0; return; }
         if (g_detail->shot_count > 0) {
             if (pressed & B_LEFT) {
                 g_shot_idx = (g_shot_idx + g_detail->shot_count - 1)
@@ -2004,6 +2423,55 @@ static void handle_detail(uint32_t pressed) {
             if (pressed & B_TRI) {
                 bs_shots_clear_app(g_detail_slug);
                 shot_kick();
+            }
+        }
+        return;
+    }
+    if (g_detail_mode == 2) {
+        if (pressed & (B_SELECT | B_CIRCLE)) { g_detail_mode = 0; return; }
+        if (g_gh_state == 1) {
+            if (pressed & B_UP) {
+                if (g_gh_sel > 0) g_gh_sel--;
+                g_gh_confirm = -1;
+                wrap_gh_notes();
+            }
+            if (pressed & B_DOWN) {
+                if (g_gh_sel < g_gh_count - 1) g_gh_sel++;
+                g_gh_confirm = -1;
+                wrap_gh_notes();
+            }
+            if (g_gh_sel < g_gh_top) g_gh_top = g_gh_sel;
+            if (g_gh_sel >= g_gh_top + GH_ROWS_VISIBLE)
+                g_gh_top = g_gh_sel - GH_ROWS_VISIBLE + 1;
+            if (pressed & B_CROSS) {
+                const BsGhRelease *rel = &g_gh[g_gh_sel];
+                if (gh_is_current(rel)) {
+                    set_msg("That is the version already on the store page.");
+                } else if (g_gh_confirm != g_gh_sel) {
+                    g_gh_confirm = g_gh_sel;
+                    set_msg("Press X again to download %s - installing it replaces the current version.",
+                            rel->tag);
+                } else {
+                    BsDetail det;
+                    memset(&det, 0, sizeof(det));
+                    snprintf(det.name, sizeof(det.name), "%s",
+                             g_detail->name);
+                    snprintf(det.version, sizeof(det.version), "%s",
+                             rel->version[0] ? rel->version : rel->tag);
+                    snprintf(det.author, sizeof(det.author), "%s",
+                             g_detail->author);
+                    snprintf(det.filename, sizeof(det.filename), "%s",
+                             rel->asset_name);
+                    snprintf(det.dl_url, sizeof(det.dl_url), "%s",
+                             rel->dl_url);
+                    snprintf(det.sha256, sizeof(det.sha256), "%s",
+                             rel->sha256);
+                    if (rel->size > 0)
+                        bs_format_size(rel->size, det.size_text,
+                                       sizeof(det.size_text));
+                    g_gh_confirm = -1;
+                    bg_start(&det, g_detail_slug, -1, 0);
+                }
             }
         }
         return;
@@ -2070,7 +2538,7 @@ static void upd_move(int dir) {
 }
 
 static void update_all(void) {
-    int i, total = 0, ok = 0, failed = 0;
+    int i, total = 0, queued = 0, failed = 0;
     for (i = 0; i < g_inst_count; i++)
         if (g_upd[i].cls == BS_CLS_UPDATE && g_upd[i].row >= 0)
             total++;
@@ -2081,24 +2549,24 @@ static void update_all(void) {
     boot_cp("updates: update-all begin, %d updates", total);
     for (i = 0; i < g_inst_count; i++) {
         const char *slug;
-        int rc;
+        int before;
         if (g_upd[i].cls != BS_CLS_UPDATE || g_upd[i].row < 0)
             continue;
         slug = g_index[g_upd[i].row].slug;
+        if (bs_queue_find(g_queue, g_queue_count, slug) >= 0) {
+            queued++;   /* already lined up counts as handled */
+            continue;
+        }
         if (fetch_detail_for(slug) != 0) { failed++; continue; }
-        rc = download_one(g_scratch, slug, NULL);
-        if (rc == 0) { ok++; dl_done_add(slug); }
-        else if (rc == 1) {
-            classify_updates();
-            upd_fix_sel();
-            set_msg("Update All stopped - %d downloaded, %d to go. The partial file resumes later.",
-                    ok, total - ok - failed);
-            return;
-        } else failed++;
+        before = g_queue_count;
+        queue_add_detail(g_scratch, slug);
+        if (g_queue_count > before) queued++;
+        else failed++;
     }
-    classify_updates();
-    upd_fix_sel();
-    set_msg("Update All finished: %d downloaded, %d failed.", ok, failed);
+    if (queued > 0 && !g_bg.active) bg_start_batch();
+    set_msg("Update All: %d update(s) queued%s, %d skipped.",
+            queued, g_bg.active ? " - downloading in the background" : "",
+            failed);
 }
 
 static void handle_updates(uint32_t pressed) {
@@ -2158,12 +2626,8 @@ static void handle_updates(uint32_t pressed) {
     if (!(pressed & B_CROSS)) return;
     if (u->cls == BS_CLS_UPDATE && u->row >= 0) {
         const char *slug = g_index[u->row].slug;
-        if (fetch_detail_for(slug) == 0) {
-            int rc = download_one(g_scratch, slug, NULL);
-            if (rc == 0) dl_done_add(slug);
-            classify_updates();
-            upd_fix_sel();
-        }
+        if (fetch_detail_for(slug) == 0)
+            bg_start(g_scratch, slug, -1, 0);
     } else if (u->tier == 3) {
         int i;
         g_picker_inst = inst;
@@ -2196,21 +2660,29 @@ static void handle_queue(uint32_t pressed) {
     if (pressed & B_UP) { if (g_list_sel > 0) g_list_sel--; }
     if (pressed & B_DOWN) { if (g_list_sel < g_queue_count - 1) g_list_sel++; }
     if ((pressed & B_START) && !(read_pad_mask() & B_SELECT)) {
-        queue_run(-1);
+        bg_start_batch();
         return;
     }
     if ((pressed & B_CROSS) && g_queue_count > 0) {
-        if (g_queue[g_list_sel].state == Q_DONE)
+        if (g_bg.active && g_bg.queue_idx == g_list_sel) {
+            bg_cancel_current();
+        } else if (g_queue[g_list_sel].state == Q_DONE) {
             set_msg("Already downloaded - Triangle removes it from the list.");
-        else
-            queue_run(g_list_sel);
+        } else {
+            bg_start(&g_queue[g_list_sel].det, g_queue[g_list_sel].slug,
+                     g_list_sel, 0);
+        }
     }
     if ((pressed & B_TRI) && g_queue_count > 0) {
-        bs_queue_remove(g_queue, &g_queue_count, g_list_sel);
-        queue_save_now();
-        if (g_list_sel >= g_queue_count) g_list_sel = g_queue_count - 1;
-        if (g_list_sel < 0) g_list_sel = 0;
-        set_msg("Removed from the queue.");
+        if (g_bg.active && g_bg.queue_idx == g_list_sel) {
+            set_msg("That one is downloading - X on it cancels before it can be removed.");
+        } else {
+            bs_queue_remove(g_queue, &g_queue_count, g_list_sel);
+            queue_save_now();
+            if (g_list_sel >= g_queue_count) g_list_sel = g_queue_count - 1;
+            if (g_list_sel < 0) g_list_sel = 0;
+            set_msg("Removed from the queue.");
+        }
     }
     if (pressed & B_SQUARE) {
         int removed = bs_queue_clear_finished(g_queue, &g_queue_count);
@@ -2247,6 +2719,15 @@ static void pkg_delete_selected(void) {
     char name[256], path[1200];
     int is_part;
     const BsPkgFile *p = &g_pkgs[g_pkg_sel];
+    if (g_bg.active) {
+        char active[1200];
+        snprintf(active, sizeof(active), "%s", g_bg.part);
+        snprintf(path, sizeof(path), "%s/%s", BS_PACKAGES_DIR, p->name);
+        if (strcmp(active, path) == 0) {
+            set_msg("That partial belongs to the download running right now - cancel it from the queue screen first.");
+            return;
+        }
+    }
     snprintf(name, sizeof(name), "%s", p->name);
     is_part = p->is_part;
     snprintf(path, sizeof(path), "%s/%s", BS_PACKAGES_DIR, name);
@@ -2333,10 +2814,13 @@ int main(int argc, char **argv) {
     g_queue = (BsQueueItem *)malloc(sizeof(BsQueueItem) * BS_QUEUE_MAX);
     g_favs = (BsFav *)malloc(sizeof(BsFav) * BS_FAVS_MAX);
     g_pkgs = (BsPkgFile *)malloc(sizeof(BsPkgFile) * BS_PKG_MAX);
+    g_gh = (BsGhRelease *)malloc(sizeof(BsGhRelease) * BS_GH_MAX);
+    g_hist = (BsHistEntry *)malloc(sizeof(BsHistEntry) * BS_HIST_MAX);
+    g_bg.det = (BsDetail *)malloc(sizeof(BsDetail));
     if (!g_html || !g_rows || !g_detail || !g_scratch || !g_inst
         || !g_pins || !g_index || !g_index_build || !g_crawl_rows
         || !g_slugmap || !g_upd || !g_upd_disp || !g_queue || !g_favs
-        || !g_pkgs) {
+        || !g_pkgs || !g_gh || !g_hist || !g_bg.det) {
         boot_cp("boot: heap alloc failed");
         return 6;
     }
@@ -2350,10 +2834,12 @@ int main(int argc, char **argv) {
     if (g_queue_count < 0) g_queue_count = 0;
     g_fav_count = bs_favs_load(BS_FAVS_PATH, g_favs, BS_FAVS_MAX);
     if (g_fav_count < 0) g_fav_count = 0;
+    g_hist_count = bs_hist_load(BS_HIST_PATH, g_hist, BS_HIST_MAX);
+    if (g_hist_count < 0) g_hist_count = 0;
     settings_load();
     visit_load();
-    boot_cp("boot: queue %d items, %d favorites", g_queue_count,
-            g_fav_count);
+    boot_cp("boot: queue %d items, %d favorites, %d searches",
+            g_queue_count, g_fav_count, g_hist_count);
 
     screen = display_open();
     if (!screen) {
@@ -2386,10 +2872,12 @@ int main(int argc, char **argv) {
         uint32_t mask, edge;
         sysUtilCheckCallback();
         if (runtime_exit_requested()) break;
+        bg_step_frame();
 
         if (g_osk_open) {
             poll_search();
             draw_search_bg();
+            draw_bg_status();
         } else {
             mask = read_pad_mask();
             edge = pressed_edges(mask, frame_start);
@@ -2410,6 +2898,7 @@ int main(int argc, char **argv) {
                 case SCR_UPDATES: handle_updates(edge); break;
                 case SCR_QUEUE: handle_queue(edge); break;
                 case SCR_PACKAGES: handle_packages(edge); break;
+                case SCR_HIST: handle_hist(edge); break;
                 default: handle_home(edge); break;
                 }
             }
@@ -2433,6 +2922,7 @@ int main(int argc, char **argv) {
     }
 
     boot_cp("exit");
+    bg_shutdown();
     visit_save();
     queue_save_now();
     if (g_osk_open) bs_osk_close();

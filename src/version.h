@@ -3,7 +3,7 @@
 /* Single source of truth for the app's display name and version.
  * The name lives here (and in the Makefile TITLE) so it can be
  * renamed in one place. Rich picked "BrewStore" on 2026-11-27. */
-#define BS_VERSION "1.02"
+#define BS_VERSION "1.03"
 #define BS_APP_NAME "BrewStore"
 #define BS_AUTHOR "Richard (Saber)"
 #define BS_TITLE_ID "STOR00001"
@@ -24,6 +24,7 @@
 #define BS_INDEX_PATH BS_USRDIR "store_index.txt"
 #define BS_SETTINGS_PATH BS_USRDIR "settings.txt"
 #define BS_VISIT_PATH BS_USRDIR "last_visit.txt"
+#define BS_HIST_PATH BS_USRDIR "search_history.txt"
 #define BS_SHOTS_DIR BS_USRDIR "cache/shots"
 #define BS_GAME_ROOT "/dev_hdd0/game"
 #define BS_PORTINSTALLER_DIR "/dev_hdd0/game/PINS00001"

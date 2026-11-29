@@ -47,6 +47,11 @@ typedef struct {
                                URLs (absolute), store order */
     int shot_count;
     char size_text[24];     /* as printed, e.g. "32.2 MB" */
+    char gh_repo[96];       /* v1.03: "owner/repo" from the page's
+                               github.com link, "" when the page
+                               links no GitHub repo. Older-version
+                               downloads + changelog read history
+                               from this repo (gh.c). */
     long long size_bytes;   /* parsed from size_text, -1 if unknown.
                                DISPLAY/DIAGNOSTICS ONLY: the store's
                                label is rounded, so this must never

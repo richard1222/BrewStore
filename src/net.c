@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <curl/curl.h>
 #include <net/net.h>
 #include <net/netctl.h>
@@ -332,20 +333,92 @@ static long long hash_existing(const char *part_path, BS_SHA256_CTX *sha) {
     return total;
 }
 
-int bs_net_download(const char *url, const char *part_path,
-                    BsProgressFn progress, void *progress_ctx,
-                    char sha_hex_out[65]) {
+struct BsDlSession {
     DlState d;
-    CURL *c;
-    CURLcode rc;
+    CURL *easy;
+    CURLM *multi;
+    int finished;
+    int final_rc;
+    char sha_hex[65];
+};
+
+/* Terminal path shared by the step engine and the wrapper:
+ * identical checks, in the identical order, to the v1.01/v1.02
+ * monolithic download (see the bs_net_download contract in
+ * net.h). rc is the transfer's CURLcode. */
+static void dl_finalize(BsDlSession *s, CURLcode rc) {
+    DlState *d = &s->d;
     uint8_t hash[32];
+    {
+        double cl = -1.0;
+        curl_easy_getinfo(s->easy, CURLINFO_RESPONSE_CODE, &d->http_code);
+        curl_easy_getinfo(s->easy, CURLINFO_CONTENT_LENGTH_DOWNLOAD, &cl);
+        if (cl >= 0.0) d->cl_seen = (long long)(cl + 0.5);
+    }
+    dl_cp("perform returned rc=%d http=%ld written=%lld",
+          (int)rc, d->http_code, d->written);
+    if (d->f) {
+        if (fclose(d->f) != 0 && rc == CURLE_OK) rc = CURLE_WRITE_ERROR;
+        d->f = NULL;
+    }
+    s->finished = 1;
+    if (d->cancel) { s->final_rc = BS_DL_CANCELLED; return; }
+    if (d->io_error) { s->final_rc = BS_DL_ERR_IO; return; }
+    if (d->range_bad) { s->final_rc = BS_DL_ERR_RANGE; return; }
+    if (d->cap_hit) { s->final_rc = BS_DL_ERR_SIZE; return; }
+    if (rc != CURLE_OK) { s->final_rc = BS_DL_ERR_TRANSPORT; return; }
+    /* Resume asked for bytes past the end of the file: the .part
+     * already holds the whole file. Its bytes are hashed in; the
+     * caller's SHA-256 check decides whether they are right. */
+    if (d->base > 0 && d->http_code == 416 && d->written == 0) {
+        dl_cp("resume: 416 - .part already holds the whole file");
+        bs_sha256_final(&d->sha, hash);
+        bs_sha256_hex(hash, s->sha_hex);
+        s->final_rc = BS_DL_OK;
+        return;
+    }
+    if (d->base > 0 && d->http_code != 206) { s->final_rc = BS_DL_ERR_RANGE; return; }
+    if (d->base == 0 && d->http_code != 200) { s->final_rc = BS_DL_ERR_HTTP; return; }
+    /* Size check against the response's real Content-Length only:
+     * expected total = .part base + this transfer's length. No
+     * Content-Length (chunked) means no expectation - curl's own
+     * completeness checks plus the SHA-256 decide. The store's
+     * rounded human label is never consulted here. */
+    {
+        long long expected_total = bs_dl_expected_total(d->base, d->cl_seen);
+        if (expected_total >= 0)
+            dl_cp("expect: total %lld bytes (content-length %lld + "
+                  "resume base %lld); have %lld",
+                  expected_total, d->cl_seen, d->base, d->base + d->written);
+        else
+            dl_cp("expect: none (response gave no content-length); "
+                  "have %lld, hash decides", d->base + d->written);
+        if (!bs_dl_size_matches(expected_total, d->base + d->written)) {
+            s->final_rc = BS_DL_ERR_SIZE;
+            return;
+        }
+    }
+    bs_sha256_final(&d->sha, hash);
+    bs_sha256_hex(hash, s->sha_hex);
+    s->final_rc = BS_DL_OK;
+}
+
+int bs_dl_begin(const char *url, const char *part_path,
+                BsProgressFn progress, void *progress_ctx,
+                BsDlSession **out) {
+    BsDlSession *s;
+    DlState *d;
     struct stat st;
-    if (!g_net_ready || !url || !part_path || !sha_hex_out) return BS_DL_ERR_TRANSPORT;
-    memset(&d, 0, sizeof(d));
-    d.progress = progress;
-    d.progress_ctx = progress_ctx;
-    d.cl_seen = -1;
-    bs_sha256_init(&d.sha);
+    if (!out) return BS_DL_ERR_TRANSPORT;
+    *out = NULL;
+    if (!g_net_ready || !url || !part_path) return BS_DL_ERR_TRANSPORT;
+    s = (BsDlSession *)calloc(1, sizeof(*s));
+    if (!s) return BS_DL_ERR_TRANSPORT;
+    d = &s->d;
+    d->progress = progress;
+    d->progress_ctx = progress_ctx;
+    d->cl_seen = -1;
+    bs_sha256_init(&d->sha);
     dl_cp("engine enter url=%s part=%s expect=content-length "
           "(store size label is display only)", url, part_path);
 
@@ -354,83 +427,154 @@ int bs_net_download(const char *url, const char *part_path,
      * existing .part is treated as a prefix and resumed with a
      * Range request; the response's Content-Length then sets the
      * expectation (base + remaining). A .part that already holds
-     * the whole file gets a 416 back, handled below - its bytes
-     * are already hashed in, and the caller's SHA-256 check is
-     * the authority on whether they are the right bytes. An
-     * unreadable .part starts over (fopen "wb" truncates it). */
+     * the whole file gets a 416 back, handled in dl_finalize -
+     * its bytes are already hashed in, and the caller's SHA-256
+     * check is the authority on whether they are the right bytes.
+     * An unreadable .part starts over (fopen "wb" truncates it). */
     if (stat(part_path, &st) == 0 && st.st_size > 0) {
         long long have = (long long)st.st_size;
-        if (hash_existing(part_path, &d.sha) == have)
-            d.base = have;
+        if (hash_existing(part_path, &d->sha) == have)
+            d->base = have;
         else
-            bs_sha256_init(&d.sha); /* unreadable prefix: fresh */
+            bs_sha256_init(&d->sha); /* unreadable prefix: fresh */
     }
 
-    dl_cp("resume decision done base=%lld", d.base);
-    d.f = fopen(part_path, d.base > 0 ? "ab" : "wb");
-    if (!d.f) { dl_cp("fopen failed for %s", part_path); return BS_DL_ERR_IO; }
+    dl_cp("resume decision done base=%lld", d->base);
+    d->f = fopen(part_path, d->base > 0 ? "ab" : "wb");
+    if (!d->f) {
+        dl_cp("fopen failed for %s", part_path);
+        free(s);
+        return BS_DL_ERR_IO;
+    }
     dl_cp("file created/opened %s (mode %s)", part_path,
-          d.base > 0 ? "append" : "write");
-    c = easy_new(url, 900L);
-    if (!c) { fclose(d.f); dl_cp("curl init failed"); return BS_DL_ERR_TRANSPORT; }
-    if (d.base > 0)
-        curl_easy_setopt(c, CURLOPT_RESUME_FROM_LARGE, (curl_off_t)d.base);
-    curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, dl_write);
-    curl_easy_setopt(c, CURLOPT_WRITEDATA, &d);
-    curl_easy_setopt(c, CURLOPT_HEADERFUNCTION, dl_header);
-    curl_easy_setopt(c, CURLOPT_HEADERDATA, &d);
-    curl_easy_setopt(c, CURLOPT_XFERINFOFUNCTION, dl_xferinfo);
-    curl_easy_setopt(c, CURLOPT_XFERINFODATA, &d);
-    curl_easy_setopt(c, CURLOPT_NOPROGRESS, 0L);
+          d->base > 0 ? "append" : "write");
+    s->easy = easy_new(url, 900L);
+    if (!s->easy) {
+        fclose(d->f);
+        d->f = NULL;
+        free(s);
+        dl_cp("curl init failed");
+        return BS_DL_ERR_TRANSPORT;
+    }
+    if (d->base > 0)
+        curl_easy_setopt(s->easy, CURLOPT_RESUME_FROM_LARGE, (curl_off_t)d->base);
+    curl_easy_setopt(s->easy, CURLOPT_WRITEFUNCTION, dl_write);
+    curl_easy_setopt(s->easy, CURLOPT_WRITEDATA, d);
+    curl_easy_setopt(s->easy, CURLOPT_HEADERFUNCTION, dl_header);
+    curl_easy_setopt(s->easy, CURLOPT_HEADERDATA, d);
+    curl_easy_setopt(s->easy, CURLOPT_XFERINFOFUNCTION, dl_xferinfo);
+    curl_easy_setopt(s->easy, CURLOPT_XFERINFODATA, d);
+    curl_easy_setopt(s->easy, CURLOPT_NOPROGRESS, 0L);
     /* Abort a stalled (not merely slow) transfer. */
-    curl_easy_setopt(c, CURLOPT_LOW_SPEED_LIMIT, 512L);
-    curl_easy_setopt(c, CURLOPT_LOW_SPEED_TIME, 30L);
-    dl_cp("perform begin (connect timeout 10s, total 900s, low-speed abort 512 B/s for 30s)");
-    rc = curl_easy_perform(c);
-    {
-        double cl = -1.0;
-        curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &d.http_code);
-        curl_easy_getinfo(c, CURLINFO_CONTENT_LENGTH_DOWNLOAD, &cl);
-        if (cl >= 0.0) d.cl_seen = (long long)(cl + 0.5);
+    curl_easy_setopt(s->easy, CURLOPT_LOW_SPEED_LIMIT, 512L);
+    curl_easy_setopt(s->easy, CURLOPT_LOW_SPEED_TIME, 30L);
+    s->multi = curl_multi_init();
+    if (!s->multi || curl_multi_add_handle(s->multi, s->easy) != CURLM_OK) {
+        if (s->multi) curl_multi_cleanup(s->multi);
+        curl_easy_cleanup(s->easy);
+        fclose(d->f);
+        d->f = NULL;
+        free(s);
+        dl_cp("curl multi init failed");
+        return BS_DL_ERR_TRANSPORT;
     }
-    dl_cp("perform returned rc=%d http=%ld written=%lld",
-          (int)rc, d.http_code, d.written);
-    curl_easy_cleanup(c);
-    if (fclose(d.f) != 0 && rc == CURLE_OK) rc = CURLE_WRITE_ERROR;
-    if (d.cancel) return BS_DL_CANCELLED;
-    if (d.io_error) return BS_DL_ERR_IO;
-    if (d.range_bad) return BS_DL_ERR_RANGE;
-    if (d.cap_hit) return BS_DL_ERR_SIZE;
-    if (rc != CURLE_OK) return BS_DL_ERR_TRANSPORT;
-    /* Resume asked for bytes past the end of the file: the .part
-     * already holds the whole file. Its bytes are hashed in; the
-     * caller's SHA-256 check decides whether they are right. */
-    if (d.base > 0 && d.http_code == 416 && d.written == 0) {
-        dl_cp("resume: 416 - .part already holds the whole file");
-        bs_sha256_final(&d.sha, hash);
-        bs_sha256_hex(hash, sha_hex_out);
-        return BS_DL_OK;
-    }
-    if (d.base > 0 && d.http_code != 206) return BS_DL_ERR_RANGE;
-    if (d.base == 0 && d.http_code != 200) return BS_DL_ERR_HTTP;
-    /* Size check against the response's real Content-Length only:
-     * expected total = .part base + this transfer's length. No
-     * Content-Length (chunked) means no expectation - curl's own
-     * completeness checks plus the SHA-256 decide. The store's
-     * rounded human label is never consulted here. */
-    {
-        long long expected_total = bs_dl_expected_total(d.base, d.cl_seen);
-        if (expected_total >= 0)
-            dl_cp("expect: total %lld bytes (content-length %lld + "
-                  "resume base %lld); have %lld",
-                  expected_total, d.cl_seen, d.base, d.base + d.written);
-        else
-            dl_cp("expect: none (response gave no content-length); "
-                  "have %lld, hash decides", d.base + d.written);
-        if (!bs_dl_size_matches(expected_total, d.base + d.written))
-            return BS_DL_ERR_SIZE;
-    }
-    bs_sha256_final(&d.sha, hash);
-    bs_sha256_hex(hash, sha_hex_out);
+    dl_cp("perform begin (step engine; connect timeout 10s, total 900s, low-speed abort 512 B/s for 30s)");
+    *out = s;
     return BS_DL_OK;
+}
+
+
+/* Millisecond wall clock for the step budget (net.c has no SDL). */
+static unsigned long dl_now_ms(void) {
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+    return (unsigned long)tv.tv_sec * 1000UL
+         + (unsigned long)tv.tv_usec / 1000UL;
+}
+
+int bs_dl_step(BsDlSession *s, int budget_ms) {
+    unsigned long start;
+    if (!s || s->finished) return 0;
+    if (budget_ms < 0) budget_ms = 0;
+    start = dl_now_ms();
+    for (;;) {
+        int running = 0;
+        CURLMcode mc;
+        if (s->d.cancel) {
+            curl_multi_remove_handle(s->multi, s->easy);
+            dl_finalize(s, CURLE_ABORTED_BY_CALLBACK);
+            return 0;
+        }
+        mc = curl_multi_perform(s->multi, &running);
+        if (mc != CURLM_OK) {
+            curl_multi_remove_handle(s->multi, s->easy);
+            dl_finalize(s, CURLE_FAILED_INIT);
+            return 0;
+        }
+        /* A finished transfer posts a DONE message. */
+        {
+            int queued = 0;
+            CURLMsg *msg;
+            int done = 0;
+            while ((msg = curl_multi_info_read(s->multi, &queued)) != NULL) {
+                if (msg->msg == CURLMSG_DONE && msg->easy_handle == s->easy) {
+                    CURLcode rc = msg->data.result;
+                    curl_multi_remove_handle(s->multi, s->easy);
+                    dl_finalize(s, rc);
+                    done = 1;
+                }
+            }
+            if (done) return 0;
+        }
+        if (!running) {
+            /* No message but nothing running: treat as complete. */
+            curl_multi_remove_handle(s->multi, s->easy);
+            dl_finalize(s, CURLE_OK);
+            return 0;
+        }
+        {
+            unsigned long elapsed = dl_now_ms() - start;
+            int wait_ms;
+            if (elapsed >= (unsigned long)budget_ms) return 1;
+            wait_ms = (int)((unsigned long)budget_ms - elapsed);
+            if (wait_ms > 10) wait_ms = 10;
+            curl_multi_wait(s->multi, NULL, 0, wait_ms, NULL);
+        }
+    }
+}
+
+int bs_dl_result(BsDlSession *s, char sha_hex_out[65]) {
+    if (!s) return BS_DL_ERR_TRANSPORT;
+    if (sha_hex_out) snprintf(sha_hex_out, 65, "%s", s->sha_hex);
+    return s->final_rc;
+}
+
+void bs_dl_cancel(BsDlSession *s) {
+    if (s) s->d.cancel = 1;
+}
+
+void bs_dl_free(BsDlSession *s) {
+    if (!s) return;
+    if (!s->finished) {
+        curl_multi_remove_handle(s->multi, s->easy);
+        if (s->d.f) {
+            fclose(s->d.f);
+            s->d.f = NULL;
+        }
+    }
+    if (s->easy) curl_easy_cleanup(s->easy);
+    if (s->multi) curl_multi_cleanup(s->multi);
+    free(s);
+}
+
+int bs_net_download(const char *url, const char *part_path,
+                    BsProgressFn progress, void *progress_ctx,
+                    char sha_hex_out[65]) {
+    BsDlSession *s = NULL;
+    int rc = bs_dl_begin(url, part_path, progress, progress_ctx, &s);
+    if (rc != BS_DL_OK) return rc;
+    while (bs_dl_step(s, 100)) { /* run to completion */ }
+    rc = bs_dl_result(s, sha_hex_out);
+    bs_dl_free(s);
+    return rc;
 }

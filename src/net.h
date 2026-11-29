@@ -67,6 +67,34 @@ int bs_net_download(const char *url, const char *part_path,
                     BsProgressFn progress, void *progress_ctx,
                     char sha_hex_out[65]);
 
+/* ---------- v1.03: step-driven download sessions ----------
+ * The same engine as bs_net_download, but the transfer advances
+ * in bounded steps (curl_multi) so the caller stays in charge of
+ * the frame loop: BrewStore's background downloads run one step
+ * per frame while the user keeps browsing. SINGLE-THREADED by
+ * design - every step runs on the caller's thread, callbacks
+ * fire only inside bs_dl_step, and no state is shared with
+ * another thread, so there is nothing to lock. (libcurl/mbedTLS
+ * thread-safety on this stack is unproven; a cooperative engine
+ * gets the same user-visible result with none of that risk.)
+ *
+ * bs_dl_begin returns a BS_DL_* code (BS_DL_OK = started).
+ * bs_dl_step advances the transfer for at most budget_ms and
+ * returns 1 while running, 0 once finished; then bs_dl_result
+ * yields the same terminal code bs_net_download would have
+ * returned and, on BS_DL_OK, the whole-file SHA-256.
+ * bs_dl_cancel asks the transfer to stop (the .part is kept and
+ * resumes later, exactly like a modal cancel). bs_dl_free
+ * releases the session in any state. */
+typedef struct BsDlSession BsDlSession;
+int  bs_dl_begin(const char *url, const char *part_path,
+                 BsProgressFn progress, void *progress_ctx,
+                 BsDlSession **out);
+int  bs_dl_step(BsDlSession *s, int budget_ms);
+int  bs_dl_result(BsDlSession *s, char sha_hex_out[65]);
+void bs_dl_cancel(BsDlSession *s);
+void bs_dl_free(BsDlSession *s);
+
 /* Pure size-expectation arithmetic, shared by the engine and the
  * host tests. content_length is the response's Content-Length
  * for THIS transfer (the remaining bytes when resuming), or -1

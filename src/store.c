@@ -750,6 +750,45 @@ int bs_parse_detail(const char *html, BsDetail *out) {
             }
         }
     }
+    /* GitHub repo (v1.03): the first github.com/<owner>/<repo>
+     * link on the page. Rich's own listings and many others link
+     * the source repo in the description; gh.c reads older
+     * releases (with published SHA-256 digests) from it. Owner
+     * and repo accept [A-Za-z0-9._-]; a trailing ".git" is cut. */
+    {
+        const char *g = find_in(html, end, "github.com/");
+        if (g) {
+            const char *p = g + strlen("github.com/");
+            char owner[40], repo[48];
+            size_t n = 0;
+            while (p < end && ((*p >= 'A' && *p <= 'Z')
+                       || (*p >= 'a' && *p <= 'z')
+                       || (*p >= '0' && *p <= '9')
+                       || *p == '-' || *p == '_' || *p == '.')) {
+                if (n + 1 < sizeof(owner)) owner[n++] = *p;
+                p++;
+            }
+            owner[n] = 0;
+            if (p < end && *p == '/' && owner[0]) {
+                p++;
+                n = 0;
+                while (p < end && ((*p >= 'A' && *p <= 'Z')
+                           || (*p >= 'a' && *p <= 'z')
+                           || (*p >= '0' && *p <= '9')
+                           || *p == '-' || *p == '_' || *p == '.')) {
+                    if (n + 1 < sizeof(repo)) repo[n++] = *p;
+                    p++;
+                }
+                repo[n] = 0;
+                n = strlen(repo);
+                if (n > 4 && strcmp(repo + n - 4, ".git") == 0)
+                    repo[n - 4] = 0;
+                if (repo[0])
+                    snprintf(out->gh_repo, sizeof(out->gh_repo),
+                             "%s/%s", owner, repo);
+            }
+        }
+    }
     return 0;
 }
 
