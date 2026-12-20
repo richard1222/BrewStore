@@ -56,3 +56,8 @@ serves.
 PSL1GHT toolchain (WSL distro CodexPS3Build): `make pkg` in this
 tree produces the installable PKG. Host-side parser tests live in
 `tests/`.
+
+## Community
+
+- Discord server: https://discord.gg/kxjXMva2NG
+- Discord: unosdoppleganger
